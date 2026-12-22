@@ -1,0 +1,133 @@
+{
+  "entities": {
+    "UserJournalState": {
+      "title": "UserJournalState",
+      "description": "Private user preference record tracking the active trading account.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "activeAccountId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Currently selected account document ID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user record was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": ["uid", "activeAccountId", "createdAt", "updatedAt"]
+    },
+    "TradingAccount": {
+      "title": "TradingAccount",
+      "description": "Single trading journal account containing compounding settings and bounded trade records (up to 200 trades).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document ID matching the path accountId."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Account display name."
+        },
+        "startingCapital": {
+          "type": "number",
+          "description": "Starting capital (>= 0)."
+        },
+        "capitalCurrency": {
+          "type": "string",
+          "enum": ["INR", "USDT"],
+          "description": "Base currency for starting capital."
+        },
+        "profitPct": {
+          "type": "number",
+          "description": "Profit percentage per win (>= 0)."
+        },
+        "lossPct": {
+          "type": "number",
+          "description": "Loss percentage per fail (>= 0)."
+        },
+        "tpTargetPct": {
+          "type": "number",
+          "description": "Display-only TP target percentage (>= 0)."
+        },
+        "displayCurrency": {
+          "type": "string",
+          "enum": ["INR", "USDT"],
+          "description": "Currency used for displaying amounts."
+        },
+        "usdtInrRate": {
+          "type": "number",
+          "description": "USDT to INR exchange rate (> 0)."
+        },
+        "autoUpdateRate": {
+          "type": "boolean",
+          "description": "Whether live USDT/INR auto-refresh is enabled."
+        },
+        "trades": {
+          "type": "array",
+          "description": "Bounded list (1 to 200 items) of trade outcome and note maps."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when account was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest account update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "startingCapital",
+        "capitalCurrency",
+        "profitPct",
+        "lossPct",
+        "tpTargetPct",
+        "displayCurrency",
+        "usdtInrRate",
+        "autoUpdateRate",
+        "trades",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserJournalState" },
+      "description": "Private user journal preference document storing activeAccountId."
+    },
+    "/users/{userId}/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/TradingAccount" },
+      "description": "Private trading journal accounts and their bounded trade sheets owned by userId."
+    }
+  }
+}

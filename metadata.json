@@ -1,0 +1,6 @@
+{
+  "name": "Trading Journal",
+  "description": "Mobile-first trading journal and compounding planner with live USDT/INR rate updates, synced logic and mistakes tracking, multi-account management, and persistent backup storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

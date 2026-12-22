@@ -1,0 +1,212 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidCurrency(val) {
+      return val is string && (val == 'INR' || val == 'USDT');
+    }
+
+    function isValidTradesList(trades) {
+      return trades is list
+        && trades.size() >= 1
+        && trades.size() <= 200
+        && trades[0] is map;
+    }
+
+    function isValidUserJournalState(data, userId) {
+      return data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.activeAccountId is string
+        && isValidId(data.activeAccountId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTradingAccount(data, userId, accountId) {
+      return data.id is string
+        && data.id == accountId
+        && isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 60
+        && data.startingCapital is number
+        && data.startingCapital >= 0
+        && data.startingCapital <= 1000000000000
+        && isValidCurrency(data.capitalCurrency)
+        && data.profitPct is number
+        && data.profitPct >= 0
+        && data.profitPct <= 10000
+        && data.lossPct is number
+        && data.lossPct >= 0
+        && data.lossPct <= 10000
+        && data.tpTargetPct is number
+        && data.tpTargetPct >= 0
+        && data.tpTargetPct <= 10000
+        && isValidCurrency(data.displayCurrency)
+        && data.usdtInrRate is number
+        && data.usdtInrRate > 0
+        && data.usdtInrRate <= 100000
+        && data.autoUpdateRate is bool
+        && isValidTradesList(data.trades)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Private user state document (activeAccountId only — no PII stored)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && incoming().keys().hasAll(['uid', 'activeAccountId', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'activeAccountId', 'createdAt', 'updatedAt'])
+        && isValidUserJournalState(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserJournalState(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['activeAccountId', 'updatedAt']);
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // Private trading accounts owned by userId
+      match /accounts/{accountId} {
+        allow get: if isValidId(userId)
+          && isValidId(accountId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(accountId)
+          && isOwner(userId)
+          && incoming().keys().hasAll([
+            'id',
+            'ownerId',
+            'name',
+            'startingCapital',
+            'capitalCurrency',
+            'profitPct',
+            'lossPct',
+            'tpTargetPct',
+            'displayCurrency',
+            'usdtInrRate',
+            'autoUpdateRate',
+            'trades',
+            'createdAt',
+            'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'id',
+            'ownerId',
+            'name',
+            'startingCapital',
+            'capitalCurrency',
+            'profitPct',
+            'lossPct',
+            'tpTargetPct',
+            'displayCurrency',
+            'usdtInrRate',
+            'autoUpdateRate',
+            'trades',
+            'createdAt',
+            'updatedAt'
+          ])
+          && isValidTradingAccount(incoming(), userId, accountId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(accountId)
+          && isOwner(userId)
+          && isValidTradingAccount(incoming(), userId, accountId)
+          && existing().ownerId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: rename account
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+            // Action: update trades list (outcomes, notes, add/delete trade)
+            || incoming().diff(existing()).affectedKeys().hasOnly(['trades', 'updatedAt'])
+            // Action: update planner settings or live rate
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'startingCapital',
+              'capitalCurrency',
+              'profitPct',
+              'lossPct',
+              'tpTargetPct',
+              'displayCurrency',
+              'usdtInrRate',
+              'autoUpdateRate',
+              'updatedAt'
+            ])
+            // Action: full account sync (e.g. reset all / restore)
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'startingCapital',
+              'capitalCurrency',
+              'profitPct',
+              'lossPct',
+              'tpTargetPct',
+              'displayCurrency',
+              'usdtInrRate',
+              'autoUpdateRate',
+              'trades',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidId(userId)
+          && isValidId(accountId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}
