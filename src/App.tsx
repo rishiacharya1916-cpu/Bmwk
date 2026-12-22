@@ -898,30 +898,20 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F4F6FA] text-slate-950">
       {/* Sticky Compact Top Header */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
-        <div className="mx-auto flex h-[54px] max-w-6xl items-center justify-between gap-3 px-3.5 sm:px-5">
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur-sm">
+        <div className="mx-auto flex h-[54px] max-w-6xl items-center justify-between gap-3 pl-[max(0.875rem,env(safe-area-inset-left))] pr-[max(0.875rem,env(safe-area-inset-right))] sm:px-5">
           <button
             type="button"
             onClick={() => setActiveTab('planner')}
             className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
           >
-            <span
-              aria-hidden="true"
-              className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-950 text-white shadow-xs"
-            >
-              <svg
-                viewBox="0 0 24 24"
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M4 17l5-5 4 4 7-8" />
-                <path d="M16 8h4v4" />
-              </svg>
-            </span>
+            <img
+              src="/app-icon-192.png"
+              alt=""
+              width={32}
+              height={32}
+              className="h-8 w-8 rounded-xl shadow-xs shrink-0"
+            />
             <span className="text-[17px] font-extrabold tracking-tight text-slate-950">
               JOURNAL
             </span>
@@ -948,7 +938,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-6xl px-3 pb-10 pt-3 sm:px-5 sm:pt-4">
+      <main className="mx-auto w-full max-w-6xl px-3 pb-[max(2.5rem,calc(env(safe-area-inset-bottom)+1.5rem))] pt-3 sm:px-5 sm:pt-4">
         {/* Account Switcher & Premium Segmented Tab Navigation */}
         <div className="mb-3.5 overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-[0_1px_3px_rgba(15,23,42,0.05)] sm:mb-4">
           <div className="flex items-center gap-3 border-b border-slate-200 bg-slate-50/70 px-3.5 py-2.5 sm:px-4">

@@ -1,0 +1,23 @@
+{
+  "name": "Trading Journal",
+  "short_name": "JOURNAL",
+  "description": "Mobile-first trading journal and compounding planner with live USDT/INR rate updates, synced logic and mistakes tracking, and persistent backup storage.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F4F6FA",
+  "theme_color": "#1E3A8A",
+  "icons": [
+    {
+      "src": "/app-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/app-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

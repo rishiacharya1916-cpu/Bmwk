@@ -44,6 +44,108 @@ jobs:
           npx cap add android
           npx cap sync android
 
+      - name: Apply custom JOURNAL Android launcher icons
+        run: |
+          if ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+          fi
+          SRC="resources/icon.png"
+          RES="android/app/src/main/res"
+          for entry in "mipmap-mdpi:48:108" "mipmap-hdpi:72:162" "mipmap-xhdpi:96:216" "mipmap-xxhdpi:144:324" "mipmap-xxxhdpi:192:432"; do
+            DIR="${entry%%:*}"
+            REST="${entry#*:}"
+            BASE="${REST%%:*}"
+            FG="${REST#*:}"
+            mkdir -p "$RES/$DIR"
+            # Legacy rounded-square icon
+            convert "$SRC" -resize "${BASE}x${BASE}" -strip "$RES/$DIR/ic_launcher.png"
+            # Circular round icon
+            HALF=$((BASE / 2))
+            convert "$SRC" -resize "${BASE}x${BASE}" \
+              \( +clone -alpha extract -draw "fill black polygon 0,0 0,$BASE $BASE,$BASE $BASE,0 fill white circle $HALF,$HALF $HALF,0" \) \
+              -alpha off -compose CopyOpacity -composite -strip "$RES/$DIR/ic_launcher_round.png"
+            # Adaptive foreground (full-bleed so zero white/blue seam on any launcher shape)
+            convert "$SRC" -resize "${FG}x${FG}" -strip "$RES/$DIR/ic_launcher_foreground.png"
+          done
+          mkdir -p "$RES/values"
+          cat > "$RES/values/ic_launcher_background.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#1E3A8A</color>
+          </resources>
+          EOF
+
+      - name: Configure Android safe-area insets (prevent status bar overlap)
+        run: |
+          MAIN_DIR="android/app/src/main/java/com/tradingjournal/app"
+          mkdir -p "$MAIN_DIR"
+          cat > "$MAIN_DIR/MainActivity.java" <<'EOF'
+          package com.tradingjournal.app;
+
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.View;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().setStatusBarColor(Color.WHITE);
+                  getWindow().setNavigationBarColor(Color.parseColor("#F4F6FA"));
+                  WindowInsetsControllerCompat controller =
+                      WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  if (controller != null) {
+                      controller.setAppearanceLightStatusBars(true);
+                      controller.setAppearanceLightNavigationBars(true);
+                  }
+                  View content = findViewById(android.R.id.content);
+                  if (content != null) {
+                      content.setBackgroundColor(Color.WHITE);
+                      ViewCompat.setOnApplyWindowInsetsListener(content, (v, windowInsets) -> {
+                          Insets insets = windowInsets.getInsets(
+                              WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                          );
+                          v.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+                          return WindowInsetsCompat.CONSUMED;
+                      });
+                      ViewCompat.requestApplyInsets(content);
+                  }
+              }
+          }
+          EOF
+
+          VALUES_DIR="android/app/src/main/res/values"
+          mkdir -p "$VALUES_DIR"
+          cat > "$VALUES_DIR/styles.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+                  <item name="colorPrimary">#2563EB</item>
+                  <item name="colorPrimaryDark">#FFFFFF</item>
+                  <item name="colorAccent">#2563EB</item>
+              </style>
+
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:background">@null</item>
+                  <item name="android:statusBarColor">#FFFFFF</item>
+                  <item name="android:navigationBarColor">#F4F6FA</item>
+                  <item name="android:windowLightStatusBar">true</item>
+              </style>
+
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">@drawable/splash</item>
+              </style>
+          </resources>
+          EOF
+
       - name: Build Debug APK
         working-directory: android
         run: |
