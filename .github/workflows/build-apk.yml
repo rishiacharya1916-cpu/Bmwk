@@ -71,7 +71,7 @@ jobs:
           cat > "$RES/values/ic_launcher_background.xml" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <color name="ic_launcher_background">#1E3A8A</color>
+              <color name="ic_launcher_background">#040914</color>
           </resources>
           EOF
 
