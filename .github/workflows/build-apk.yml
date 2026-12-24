@@ -35,40 +35,14 @@ jobs:
       - name: Build web app
         run: npm run build
 
-      - name: Install Capacitor Android, Preferences & Social Login
-        run: npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/preferences@7 @capgo/capacitor-social-login@7 --legacy-peer-deps
+      - name: Install Capacitor Android & Preferences
+        run: npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/preferences@7 --legacy-peer-deps
 
       - name: Add Android platform & sync web assets
         run: |
           rm -rf android
           npx cap add android
           npx cap sync android
-
-      - name: Fix SocialLogin Gradle deps for Capacitor 7 (compileSdk 35)
-        run: |
-          cat >> android/gradle.properties <<'EOF'
-
-          # Only bundle Google Sign-In (avoids unused Facebook manifest & androidx.browser 1.9.0 compileSdk 36 requirement)
-          socialLogin.google.include=true
-          socialLogin.google.dependencyType=implementation
-          socialLogin.facebook.include=false
-          socialLogin.facebook.dependencyType=compileOnly
-          socialLogin.apple.include=false
-          socialLogin.apple.dependencyType=compileOnly
-          socialLogin.twitter.include=false
-          socialLogin.twitter.dependencyType=compileOnly
-          EOF
-
-          cat >> android/build.gradle <<'EOF'
-
-          subprojects {
-              configurations.all {
-                  resolutionStrategy {
-                      force 'androidx.browser:browser:1.8.0'
-                  }
-              }
-          }
-          EOF
 
       - name: Apply custom JOURNAL Android launcher icons
         run: |
@@ -103,15 +77,142 @@ jobs:
 
       - name: Configure Android safe-area insets & native Google Sign-In
         run: |
+          # Add Google Play Services Auth directly (avoids bloated multi-provider plugins & Gradle conflicts)
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/app/build.gradle")
+          text = p.read_text(encoding="utf-8")
+          needle = "implementation project(':capacitor-android')"
+          dep = "    implementation 'com.google.android.gms:play-services-auth:21.2.0'"
+          if "play-services-auth" not in text:
+              assert needle in text, f"Expected '{needle}' in android/app/build.gradle"
+              text = text.replace(needle, needle + "\n" + dep, 1)
+              p.write_text(text, encoding="utf-8")
+          PY
+          grep -q "play-services-auth:21.2.0" android/app/build.gradle
+
           MAIN_DIR="android/app/src/main/java/com/tradingjournal/app"
           mkdir -p "$MAIN_DIR"
-          cat > "$MAIN_DIR/MainActivity.java" <<'EOF'
+
+          cat > "$MAIN_DIR/NativeGoogleAuthPlugin.java" <<'EOF'
           package com.tradingjournal.app;
 
           import android.content.Intent;
+          import androidx.activity.result.ActivityResult;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.ActivityCallback;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.google.android.gms.auth.api.signin.GoogleSignIn;
+          import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
+          import com.google.android.gms.auth.api.signin.GoogleSignInClient;
+          import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
+          import com.google.android.gms.common.api.ApiException;
+          import com.google.android.gms.tasks.Task;
+
+          @CapacitorPlugin(name = "NativeGoogleAuth")
+          public class NativeGoogleAuthPlugin extends Plugin {
+              private String lastWebClientId;
+
+              private GoogleSignInClient buildClient(String webClientId) {
+                  GoogleSignInOptions.Builder builder = new GoogleSignInOptions.Builder(
+                      GoogleSignInOptions.DEFAULT_SIGN_IN
+                  ).requestEmail();
+                  if (webClientId != null && !webClientId.trim().isEmpty()) {
+                      builder.requestIdToken(webClientId.trim());
+                  }
+                  return GoogleSignIn.getClient(getActivity(), builder.build());
+              }
+
+              @PluginMethod
+              public void signIn(PluginCall call) {
+                  String webClientId = call.getString("webClientId");
+                  if (webClientId == null || webClientId.trim().isEmpty()) {
+                      call.reject("MISSING_WEB_CLIENT_ID");
+                      return;
+                  }
+                  if (getActivity() == null) {
+                      call.reject("Activity unavailable.");
+                      return;
+                  }
+
+                  lastWebClientId = webClientId.trim();
+                  GoogleSignInClient client = buildClient(lastWebClientId);
+
+                  // Clear cached account first so user always gets the account picker
+                  client.signOut().addOnCompleteListener(getActivity(), task -> {
+                      try {
+                          Intent signInIntent = client.getSignInIntent();
+                          startActivityForResult(call, signInIntent, "handleSignInResult");
+                      } catch (Exception e) {
+                          call.reject("Google sign-in launch failed: " + e.getMessage());
+                      }
+                  });
+              }
+
+              @ActivityCallback
+              private void handleSignInResult(PluginCall call, ActivityResult result) {
+                  if (call == null) {
+                      return;
+                  }
+                  Intent data = result != null ? result.getData() : null;
+                  if (data == null) {
+                      call.reject("Sign-in cancelled.", "12501");
+                      return;
+                  }
+
+                  try {
+                      Task<GoogleSignInAccount> task = GoogleSignIn.getSignedInAccountFromIntent(data);
+                      GoogleSignInAccount account = task.getResult(ApiException.class);
+                      String idToken = account != null ? account.getIdToken() : null;
+                      if (idToken == null || idToken.isEmpty()) {
+                          call.reject("Could not get Google ID token on this device.");
+                          return;
+                      }
+
+                      JSObject ret = new JSObject();
+                      ret.put("idToken", idToken);
+                      ret.put("email", account.getEmail());
+                      ret.put("displayName", account.getDisplayName());
+                      call.resolve(ret);
+                  } catch (ApiException e) {
+                      int code = e.getStatusCode();
+                      if (code == 10) {
+                          call.reject("DEVELOPER_ERROR (code 10): SHA-1 fingerprint not registered for this APK.", "10");
+                      } else if (code == 12501 || code == 12502) {
+                          call.reject("Sign-in cancelled.", String.valueOf(code));
+                      } else {
+                          call.reject("Google sign-in failed (code " + code + "): " + e.getMessage(), String.valueOf(code));
+                      }
+                  } catch (Exception e) {
+                      call.reject("Google sign-in failed: " + e.getMessage());
+                  }
+              }
+
+              @PluginMethod
+              public void signOut(PluginCall call) {
+                  if (getActivity() == null) {
+                      call.resolve();
+                      return;
+                  }
+                  String webClientId = call.getString("webClientId", lastWebClientId);
+                  try {
+                      GoogleSignInClient client = buildClient(webClientId);
+                      client.signOut().addOnCompleteListener(getActivity(), task -> call.resolve());
+                  } catch (Exception e) {
+                      call.resolve();
+                  }
+              }
+          }
+          EOF
+
+          cat > "$MAIN_DIR/MainActivity.java" <<'EOF'
+          package com.tradingjournal.app;
+
           import android.graphics.Color;
           import android.os.Bundle;
-          import android.util.Log;
           import android.view.View;
           import androidx.core.graphics.Insets;
           import androidx.core.view.ViewCompat;
@@ -119,15 +220,11 @@ jobs:
           import androidx.core.view.WindowInsetsCompat;
           import androidx.core.view.WindowInsetsControllerCompat;
           import com.getcapacitor.BridgeActivity;
-          import com.getcapacitor.Plugin;
-          import com.getcapacitor.PluginHandle;
-          import ee.forgr.capacitor.social.login.GoogleProvider;
-          import ee.forgr.capacitor.social.login.ModifiedMainActivityForSocialLoginPlugin;
-          import ee.forgr.capacitor.social.login.SocialLoginPlugin;
 
-          public class MainActivity extends BridgeActivity implements ModifiedMainActivityForSocialLoginPlugin {
+          public class MainActivity extends BridgeActivity {
               @Override
               protected void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(NativeGoogleAuthPlugin.class);
                   super.onCreate(savedInstanceState);
                   getWindow().setStatusBarColor(Color.WHITE);
                   getWindow().setNavigationBarColor(Color.parseColor("#F4F6FA"));
@@ -150,28 +247,6 @@ jobs:
                       ViewCompat.requestApplyInsets(content);
                   }
               }
-
-              @Override
-              public void onActivityResult(int requestCode, int resultCode, Intent data) {
-                  super.onActivityResult(requestCode, resultCode, data);
-                  if (requestCode >= GoogleProvider.REQUEST_AUTHORIZE_GOOGLE_MIN &&
-                      requestCode < GoogleProvider.REQUEST_AUTHORIZE_GOOGLE_MAX) {
-                      PluginHandle pluginHandle = getBridge().getPlugin("SocialLogin");
-                      if (pluginHandle == null) {
-                          Log.i("Google Activity Result", "SocialLogin plugin handle is null");
-                          return;
-                      }
-                      Plugin plugin = pluginHandle.getInstance();
-                      if (!(plugin instanceof SocialLoginPlugin)) {
-                          Log.i("Google Activity Result", "SocialLogin plugin instance mismatch");
-                          return;
-                      }
-                      ((SocialLoginPlugin) plugin).handleGoogleLoginIntent(requestCode, data);
-                  }
-              }
-
-              @Override
-              public void IHaveModifiedTheMainActivityForTheUseWithSocialLoginPlugin() {}
           }
           EOF
 
@@ -226,8 +301,23 @@ jobs:
       - name: Build Debug APK
         working-directory: android
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+
+      - name: Report Gradle error summary
+        if: failure()
+        run: |
+          {
+            echo "### Gradle Build Error Summary"
+            echo '```'
+            if [ -f "$RUNNER_TEMP/gradle.log" ]; then
+              grep -E "FAILURE:|What went wrong|Execution failed|> |error:|ERROR:|Could not resolve|cannot find symbol" "$RUNNER_TEMP/gradle.log" | tail -n 50 || tail -n 50 "$RUNNER_TEMP/gradle.log"
+            else
+              echo "gradle.log not found"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload JOURNAL APK artifact
         uses: actions/upload-artifact@v4

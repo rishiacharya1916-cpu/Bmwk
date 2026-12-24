@@ -154,28 +154,15 @@ function buildAccountFields(acc: TradingAccount) {
   };
 }
 
-interface CapacitorSocialLoginResult {
-  provider?: string;
-  result?: {
-    idToken?: string | null;
-    accessToken?: { token?: string | null } | string | null;
-  };
+interface NativeGoogleAuthResult {
+  idToken?: string | null;
+  email?: string | null;
+  displayName?: string | null;
 }
 
-interface CapacitorSocialLoginPlugin {
-  initialize: (options: {
-    google: {
-      webClientId: string;
-      mode?: 'online' | 'offline';
-    };
-  }) => Promise<void>;
-  login: (options: {
-    provider: 'google';
-    options: {
-      scopes?: string[];
-    };
-  }) => Promise<CapacitorSocialLoginResult>;
-  logout: (options: { provider: 'google' }) => Promise<void>;
+interface NativeGoogleAuthPlugin {
+  signIn: (options: { webClientId: string }) => Promise<NativeGoogleAuthResult>;
+  signOut: (options?: { webClientId?: string }) => Promise<void>;
 }
 
 interface CapacitorWindow {
@@ -183,12 +170,10 @@ interface CapacitorWindow {
     isNativePlatform?: () => boolean;
     getPlatform?: () => string;
     Plugins?: {
-      SocialLogin?: CapacitorSocialLoginPlugin;
+      NativeGoogleAuth?: NativeGoogleAuthPlugin;
     };
   };
 }
-
-let socialLoginInitialized = false;
 
 function getCapacitorBridge(): CapacitorWindow['Capacitor'] | null {
   try {
@@ -208,13 +193,9 @@ export function isNativeCapacitorApp(): boolean {
   return platform === 'android' || platform === 'ios';
 }
 
-function getNativeSocialLogin(): CapacitorSocialLoginPlugin | null {
-  const plugin = getCapacitorBridge()?.Plugins?.SocialLogin;
-  if (
-    plugin &&
-    typeof plugin.initialize === 'function' &&
-    typeof plugin.login === 'function'
-  ) {
+function getNativeGoogleAuth(): NativeGoogleAuthPlugin | null {
+  const plugin = getCapacitorBridge()?.Plugins?.NativeGoogleAuth;
+  if (plugin && typeof plugin.signIn === 'function') {
     return plugin;
   }
   return null;
@@ -222,8 +203,8 @@ function getNativeSocialLogin(): CapacitorSocialLoginPlugin | null {
 
 export async function signInWithGoogle(): Promise<User> {
   if (isNativeCapacitorApp()) {
-    const socialLogin = getNativeSocialLogin();
-    if (!socialLogin) {
+    const nativeGoogleAuth = getNativeGoogleAuth();
+    if (!nativeGoogleAuth) {
       throw new Error('APK_UPDATE_REQUIRED');
     }
 
@@ -232,31 +213,8 @@ export async function signInWithGoogle(): Promise<User> {
       throw new Error('MISSING_WEB_CLIENT_ID');
     }
 
-    if (!socialLoginInitialized) {
-      await socialLogin.initialize({
-        google: {
-          webClientId,
-          mode: 'online',
-        },
-      });
-      socialLoginInitialized = true;
-    }
-
-    let loginRes: CapacitorSocialLoginResult;
-    try {
-      loginRes = await socialLogin.login({
-        provider: 'google',
-        options: {
-          scopes: ['profile', 'email'],
-        },
-      });
-    } catch (err) {
-      // Allow re-initialization if a configuration or state error happened
-      socialLoginInitialized = false;
-      throw err;
-    }
-
-    const idToken = loginRes?.result?.idToken;
+    const loginRes = await nativeGoogleAuth.signIn({ webClientId });
+    const idToken = loginRes?.idToken;
     if (!idToken) {
       throw new Error('Could not get Google ID token on this device.');
     }
@@ -272,9 +230,12 @@ export async function signInWithGoogle(): Promise<User> {
 
 export async function signOutUser(): Promise<void> {
   if (isNativeCapacitorApp()) {
-    const socialLogin = getNativeSocialLogin();
-    if (socialLogin && typeof socialLogin.logout === 'function') {
-      await socialLogin.logout({ provider: 'google' }).catch(() => {});
+    const nativeGoogleAuth = getNativeGoogleAuth();
+    if (nativeGoogleAuth && typeof nativeGoogleAuth.signOut === 'function') {
+      const webClientId = (firebaseConfig.oAuthClientId ?? '').trim();
+      await nativeGoogleAuth
+        .signOut(webClientId ? { webClientId } : undefined)
+        .catch(() => {});
     }
   }
   await signOut(auth);
