@@ -44,6 +44,32 @@ jobs:
           npx cap add android
           npx cap sync android
 
+      - name: Fix SocialLogin Gradle deps for Capacitor 7 (compileSdk 35)
+        run: |
+          cat >> android/gradle.properties <<'EOF'
+
+          # Only bundle Google Sign-In (avoids unused Facebook manifest & androidx.browser 1.9.0 compileSdk 36 requirement)
+          socialLogin.google.include=true
+          socialLogin.google.dependencyType=implementation
+          socialLogin.facebook.include=false
+          socialLogin.facebook.dependencyType=compileOnly
+          socialLogin.apple.include=false
+          socialLogin.apple.dependencyType=compileOnly
+          socialLogin.twitter.include=false
+          socialLogin.twitter.dependencyType=compileOnly
+          EOF
+
+          cat >> android/build.gradle <<'EOF'
+
+          subprojects {
+              configurations.all {
+                  resolutionStrategy {
+                      force 'androidx.browser:browser:1.8.0'
+                  }
+              }
+          }
+          EOF
+
       - name: Apply custom JOURNAL Android launcher icons
         run: |
           if ! command -v convert >/dev/null 2>&1; then
@@ -175,36 +201,33 @@ jobs:
           </resources>
           EOF
 
-      - name: Optional pinned debug keystore
+      - name: Prepare debug keystore & print SHA-1 for Google Sign-In
         env:
           ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
         run: |
+          mkdir -p "$HOME/.android"
+          KEYSTORE="$HOME/.android/debug.keystore"
           if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
-            mkdir -p "$HOME/.android"
-            echo "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
+            echo "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
             echo "Restored pinned debug keystore from secret."
+          elif [ ! -f "$KEYSTORE" ]; then
+            keytool -genkey -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
+          FINGERPRINTS="$(keytool -list -v -keystore "$KEYSTORE" -alias androiddebugkey -storepass android -keypass android | grep -E 'SHA1:|SHA256:' | sed 's/^[[:space:]]*//')"
+          {
+            echo "### Google Sign-In Android Fingerprint"
+            echo "Copy the **SHA1** line below and add it in Firebase Project Settings for package \`com.tradingjournal.app\`:"
+            echo '```'
+            echo "$FINGERPRINTS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$FINGERPRINTS"
 
       - name: Build Debug APK
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-
-      - name: Print APK SHA-1 fingerprint for Google Sign-In
-        run: |
-          KEYSTORE="$HOME/.android/debug.keystore"
-          if [ -f "$KEYSTORE" ]; then
-            FINGERPRINTS="$(keytool -list -v -keystore "$KEYSTORE" -alias androiddebugkey -storepass android -keypass android | grep -E 'SHA1:|SHA256:' | sed 's/^[[:space:]]*//')"
-            {
-              echo "### Google Sign-In Android Fingerprint"
-              echo "Register this SHA-1 in Firebase / Google Cloud Console for package \`com.tradingjournal.app\`:"
-              echo '```'
-              echo "$FINGERPRINTS"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "$FINGERPRINTS"
-          fi
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload JOURNAL APK artifact
         uses: actions/upload-artifact@v4
