@@ -93,6 +93,8 @@ const LogicTradeCard = memo(function LogicTradeCard({
   };
 
   const startDisp = convertCurrency(row.startBase, baseCurrency, displayCurrency, usdtInrRate);
+  const endDisp = convertCurrency(row.projectedEndBase, baseCurrency, displayCurrency, usdtInrRate);
+  const endColor = trade.outcome === 'loss' ? 'text-[#DC2626]' : 'text-[#059669]';
   const outcomeText =
     trade.outcome === 'win' ? 'Win' : trade.outcome === 'loss' ? 'Loss' : 'Pending';
   const outcomeColor =
@@ -125,6 +127,9 @@ const LogicTradeCard = memo(function LogicTradeCard({
             </div>
             <div className="text-[11px] font-medium text-slate-500 tabular-nums">
               {formatCurrencyAmount(startDisp, displayCurrency)}
+              <span className={`ml-1 font-semibold ${endColor}`}>
+                → {formatCurrencyAmount(endDisp, displayCurrency)}
+              </span>
             </div>
           </div>
 

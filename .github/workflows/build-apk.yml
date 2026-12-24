@@ -35,8 +35,8 @@ jobs:
       - name: Build web app
         run: npm run build
 
-      - name: Install Capacitor Android & Preferences
-        run: npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/preferences@7 --legacy-peer-deps
+      - name: Install Capacitor Android, Preferences & Social Login
+        run: npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/preferences@7 @capgo/capacitor-social-login@7 --legacy-peer-deps
 
       - name: Add Android platform & sync web assets
         run: |
@@ -75,15 +75,17 @@ jobs:
           </resources>
           EOF
 
-      - name: Configure Android safe-area insets (prevent status bar overlap)
+      - name: Configure Android safe-area insets & native Google Sign-In
         run: |
           MAIN_DIR="android/app/src/main/java/com/tradingjournal/app"
           mkdir -p "$MAIN_DIR"
           cat > "$MAIN_DIR/MainActivity.java" <<'EOF'
           package com.tradingjournal.app;
 
+          import android.content.Intent;
           import android.graphics.Color;
           import android.os.Bundle;
+          import android.util.Log;
           import android.view.View;
           import androidx.core.graphics.Insets;
           import androidx.core.view.ViewCompat;
@@ -91,8 +93,13 @@ jobs:
           import androidx.core.view.WindowInsetsCompat;
           import androidx.core.view.WindowInsetsControllerCompat;
           import com.getcapacitor.BridgeActivity;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginHandle;
+          import ee.forgr.capacitor.social.login.GoogleProvider;
+          import ee.forgr.capacitor.social.login.ModifiedMainActivityForSocialLoginPlugin;
+          import ee.forgr.capacitor.social.login.SocialLoginPlugin;
 
-          public class MainActivity extends BridgeActivity {
+          public class MainActivity extends BridgeActivity implements ModifiedMainActivityForSocialLoginPlugin {
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -117,6 +124,28 @@ jobs:
                       ViewCompat.requestApplyInsets(content);
                   }
               }
+
+              @Override
+              public void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode >= GoogleProvider.REQUEST_AUTHORIZE_GOOGLE_MIN &&
+                      requestCode < GoogleProvider.REQUEST_AUTHORIZE_GOOGLE_MAX) {
+                      PluginHandle pluginHandle = getBridge().getPlugin("SocialLogin");
+                      if (pluginHandle == null) {
+                          Log.i("Google Activity Result", "SocialLogin plugin handle is null");
+                          return;
+                      }
+                      Plugin plugin = pluginHandle.getInstance();
+                      if (!(plugin instanceof SocialLoginPlugin)) {
+                          Log.i("Google Activity Result", "SocialLogin plugin instance mismatch");
+                          return;
+                      }
+                      ((SocialLoginPlugin) plugin).handleGoogleLoginIntent(requestCode, data);
+                  }
+              }
+
+              @Override
+              public void IHaveModifiedTheMainActivityForTheUseWithSocialLoginPlugin() {}
           }
           EOF
 
@@ -146,11 +175,36 @@ jobs:
           </resources>
           EOF
 
+      - name: Optional pinned debug keystore
+        env:
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
+            mkdir -p "$HOME/.android"
+            echo "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
+            echo "Restored pinned debug keystore from secret."
+          fi
+
       - name: Build Debug APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+
+      - name: Print APK SHA-1 fingerprint for Google Sign-In
+        run: |
+          KEYSTORE="$HOME/.android/debug.keystore"
+          if [ -f "$KEYSTORE" ]; then
+            FINGERPRINTS="$(keytool -list -v -keystore "$KEYSTORE" -alias androiddebugkey -storepass android -keypass android | grep -E 'SHA1:|SHA256:' | sed 's/^[[:space:]]*//')"
+            {
+              echo "### Google Sign-In Android Fingerprint"
+              echo "Register this SHA-1 in Firebase / Google Cloud Console for package \`com.tradingjournal.app\`:"
+              echo '```'
+              echo "$FINGERPRINTS"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "$FINGERPRINTS"
+          fi
 
       - name: Upload JOURNAL APK artifact
         uses: actions/upload-artifact@v4

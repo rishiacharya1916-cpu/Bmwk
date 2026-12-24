@@ -77,6 +77,7 @@ export default function App() {
   const activePrefDirtyRef = useRef(false);
   const syncTimerRef = useRef<number | null>(null);
   const localSaveTimerRef = useRef<number | null>(null);
+  const tradeCountStashRef = useRef<{ accountId: string; trades: TradeRecord[] } | null>(null);
   const storeRef = useRef<JournalStore>(store);
   storeRef.current = store;
 
@@ -304,7 +305,7 @@ export default function App() {
   );
 
   const updateActiveAccount = useCallback(
-    (patch: Partial<TradingAccount> & { tradeCount?: number }) => {
+    (patch: Partial<TradingAccount> & { tradeCount?: number }, immediate = true) => {
       const targetId = storeRef.current.activeAccountId;
       commitStore(
         (prev) => ({
@@ -312,10 +313,28 @@ export default function App() {
           accounts: prev.accounts.map((acc) => {
             if (acc.id !== targetId) return acc;
             const { tradeCount, ...rest } = patch;
-            const nextTrades =
-              tradeCount !== undefined
-                ? resizeTradesArray(acc.trades, tradeCount)
-                : acc.trades;
+            let nextTrades = acc.trades;
+
+            if (tradeCount !== undefined) {
+              // Stash full trade list during live typing so backspacing "15" -> "1" -> "18" never drops notes/ticks
+              if (
+                !tradeCountStashRef.current ||
+                tradeCountStashRef.current.accountId !== targetId ||
+                acc.trades.length > tradeCountStashRef.current.trades.length
+              ) {
+                tradeCountStashRef.current = { accountId: targetId, trades: acc.trades };
+              }
+              const baseTrades =
+                tradeCountStashRef.current &&
+                tradeCountStashRef.current.accountId === targetId
+                  ? tradeCountStashRef.current.trades
+                  : acc.trades;
+              nextTrades = resizeTradesArray(baseTrades, tradeCount);
+              if (immediate) {
+                tradeCountStashRef.current = null;
+              }
+            }
+
             return {
               ...acc,
               ...rest,
@@ -324,7 +343,7 @@ export default function App() {
             };
           }),
         }),
-        true,
+        immediate,
       );
       markAccountDirty(targetId);
     },
@@ -428,14 +447,32 @@ export default function App() {
       const signedInUser = await signInWithGoogle();
       showToast(`Signed in as ${signedInUser.displayName || signedInUser.email}`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sign-in cancelled.';
-      setCloudError(
-        msg.includes('popup-closed')
-          ? 'Sign-in window closed.'
-          : msg.includes('unauthorized-domain') || msg.includes('webview')
-            ? 'Google popup sign-in is unavailable in this WebView. Use Local Backup & Restore below.'
-            : msg,
-      );
+      const msg = err instanceof Error ? err.message : String(err ?? 'Sign-in cancelled.');
+      const lower = msg.toLowerCase();
+      if (lower.includes('popup-closed') || lower.includes('cancel')) {
+        setCloudError('Sign-in cancelled.');
+      } else if (msg === 'APK_UPDATE_REQUIRED') {
+        setCloudError(
+          'This installed APK uses an older login setup. Rebuild & install the latest APK from GitHub Actions, or use Local Backup & Restore below.',
+        );
+      } else if (
+        lower.includes('28444') ||
+        lower.includes('developer_error') ||
+        lower.includes('developer console') ||
+        lower.includes('no credential') ||
+        lower.includes('code 10') ||
+        lower.includes(': 10')
+      ) {
+        setCloudError(
+          'Google Sign-In needs this APK’s SHA-1 fingerprint registered in Firebase / Google Cloud Console for package com.tradingjournal.app (copy it from the GitHub Actions build summary). Your data stays saved locally.',
+        );
+      } else if (lower.includes('unauthorized-domain') || lower.includes('webview')) {
+        setCloudError(
+          'WebView popup sign-in is blocked by Google. Install the latest APK from GitHub Actions or use Local Backup & Restore below.',
+        );
+      } else {
+        setCloudError(msg || 'Google sign-in failed. Please try again.');
+      }
     } finally {
       setAuthLoading(false);
     }

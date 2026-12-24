@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, RefreshCw, X } from 'lucide-react';
 import type {
   AccountSummary,
@@ -24,15 +24,150 @@ interface TradeSheetRowProps {
   base: CurrencyCode;
   disp: CurrencyCode;
   rate: number;
+  profitPct: number;
   onToggle: (tradeId: string, target: TradeOutcome) => void;
   onOpenLogic: (tradeId: string) => void;
 }
+
+const MobileTradeSheetRow = memo(function MobileTradeSheetRow({
+  row,
+  base,
+  disp,
+  rate,
+  profitPct,
+  onToggle,
+  onOpenLogic,
+}: TradeSheetRowProps) {
+  const startDisp = convertCurrency(row.startBase, base, disp, rate);
+  const tpDisp = convertCurrency(row.tpBase, base, disp, rate);
+  const endDisp = convertCurrency(row.projectedEndBase, base, disp, rate);
+  const isWin = row.trade.outcome === 'win';
+  const isLoss = row.trade.outcome === 'loss';
+
+  return (
+    <div
+      className={`border-b border-slate-300 last:border-b-0 ${
+        isWin ? 'bg-emerald-50/60' : isLoss ? 'bg-rose-50/60' : 'bg-white'
+      }`}
+    >
+      {/* Main row: #, Start, Win, Loss, TP */}
+      <div className="grid grid-cols-[34px_minmax(0,1.15fr)_42px_42px_minmax(0,1fr)] items-stretch">
+        <div className="flex items-center justify-center border-r border-slate-200 px-0.5 py-2">
+          <button
+            type="button"
+            onClick={() => onOpenLogic(row.trade.id)}
+            title={`Open Trade #${row.index + 1} in Logic & Mistakes`}
+            className="inline-flex min-h-[38px] min-w-[30px] items-center justify-center rounded-lg text-[13px] font-bold text-slate-900 underline-offset-2 hover:text-[#2563EB] hover:underline tabular-nums"
+          >
+            #{row.index + 1}
+          </button>
+        </div>
+
+        <div className="flex flex-col justify-center border-r border-slate-200 px-2 py-2 text-right tabular-nums">
+          <div className="text-[13.5px] font-bold leading-tight text-slate-950 whitespace-nowrap">
+            {formatCurrencyAmount(startDisp, disp)}
+          </div>
+          <div
+            className={`mt-0.5 text-[11px] font-semibold leading-tight ${
+              isWin ? 'text-[#059669]' : isLoss ? 'text-[#DC2626]' : 'text-slate-400'
+            }`}
+          >
+            {isWin ? 'Win' : isLoss ? 'Loss' : 'Pending'}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-center border-r border-slate-200">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={isWin}
+            aria-label={`Mark trade ${row.index + 1} as win`}
+            onClick={() => onToggle(row.trade.id, 'win')}
+            className="flex min-h-[50px] w-full items-center justify-center active:scale-95"
+          >
+            <span
+              className={`flex h-7 w-7 items-center justify-center rounded-lg border-[1.5px] ${
+                isWin
+                  ? 'border-[#059669] bg-[#059669] text-white shadow-xs'
+                  : 'border-slate-300 bg-white text-transparent'
+              }`}
+            >
+              <Check className="h-4 w-4 stroke-[3]" />
+            </span>
+          </button>
+        </div>
+
+        <div className="flex items-center justify-center border-r border-slate-200">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={isLoss}
+            aria-label={`Mark trade ${row.index + 1} as loss`}
+            onClick={() => onToggle(row.trade.id, 'loss')}
+            className="flex min-h-[50px] w-full items-center justify-center active:scale-95"
+          >
+            <span
+              className={`flex h-7 w-7 items-center justify-center rounded-lg border-[1.5px] ${
+                isLoss
+                  ? 'border-[#DC2626] bg-[#DC2626] text-white shadow-xs'
+                  : 'border-slate-300 bg-white text-transparent'
+              }`}
+            >
+              <X className="h-4 w-4 stroke-[3]" />
+            </span>
+          </button>
+        </div>
+
+        <div className="flex flex-col justify-center px-2 py-2 text-right tabular-nums">
+          <div className="text-[13.5px] font-bold leading-tight text-slate-950 whitespace-nowrap">
+            {formatCurrencyAmount(tpDisp, disp)}
+          </div>
+          <div className="mt-0.5 text-[10.5px] font-medium leading-tight text-slate-400 whitespace-nowrap">
+            {formatSecondaryConversion(row.tpBase, base, disp, rate)}
+          </div>
+        </div>
+      </div>
+
+      {/* Dedicated full-width End Bal row */}
+      <div
+        className={`flex items-center justify-between gap-2 border-t border-dashed px-3 py-1.5 ${
+          isWin
+            ? 'border-emerald-200 bg-emerald-100/45'
+            : isLoss
+              ? 'border-rose-200 bg-rose-100/45'
+              : 'border-slate-200 bg-slate-50/75'
+        }`}
+      >
+        <div className="flex items-baseline gap-1.5 min-w-0">
+          <span
+            className={`text-[11.5px] font-bold tracking-wide uppercase whitespace-nowrap ${
+              isLoss ? 'text-[#DC2626]' : 'text-[#059669]'
+            }`}
+          >
+            End Bal
+          </span>
+          <span className="truncate text-[11px] font-medium text-slate-500">
+            {isWin ? 'After win' : isLoss ? 'After loss' : `After +${profitPct}%`}
+          </span>
+        </div>
+        <span
+          className={`text-[15px] font-extrabold leading-tight tracking-tight tabular-nums whitespace-nowrap ${
+            isLoss ? 'text-[#DC2626]' : 'text-[#059669]'
+          }`}
+        >
+          {formatCurrencyAmount(endDisp, disp)}
+        </span>
+      </div>
+    </div>
+  );
+});
 
 const TradeSheetRow = memo(function TradeSheetRow({
   row,
   base,
   disp,
   rate,
+  profitPct,
   onToggle,
   onOpenLogic,
 }: TradeSheetRowProps) {
@@ -52,28 +187,19 @@ const TradeSheetRow = memo(function TradeSheetRow({
             : 'bg-white hover:bg-slate-50/70'
       }`}
     >
-      <td className="border-r border-slate-200 px-1 py-2 text-center align-middle md:px-3">
+      <td className="border-r border-slate-200 px-3 py-2.5 text-center align-middle">
         <button
           type="button"
           onClick={() => onOpenLogic(row.trade.id)}
           title={`Open Trade #${row.index + 1} in Logic & Mistakes`}
-          className="inline-flex min-h-[36px] min-w-[30px] items-center justify-center rounded-lg text-xs font-bold text-slate-900 underline-offset-2 hover:text-[#2563EB] hover:underline tabular-nums sm:text-sm"
+          className="inline-flex min-h-[36px] min-w-[34px] items-center justify-center rounded-lg text-sm font-bold text-slate-900 underline-offset-2 hover:text-[#2563EB] hover:underline tabular-nums"
         >
           #{row.index + 1}
         </button>
       </td>
 
-      <td className="border-r border-slate-200 px-2 py-2 text-right align-middle text-[12px] font-semibold text-slate-950 tabular-nums sm:text-sm md:px-4">
-        <div className="leading-tight whitespace-nowrap">
-          {formatCurrencyAmount(startDisp, disp)}
-        </div>
-        <div
-          className={`mt-0.5 text-[10px] font-medium md:hidden ${
-            isWin ? 'text-[#059669]' : isLoss ? 'text-[#DC2626]' : 'text-slate-400'
-          }`}
-        >
-          {isWin ? 'Win' : isLoss ? 'Loss' : 'Pending'}
-        </div>
+      <td className="border-r border-slate-200 px-4 py-2.5 text-right align-middle text-[15px] font-semibold text-slate-950 tabular-nums whitespace-nowrap">
+        {formatCurrencyAmount(startDisp, disp)}
       </td>
 
       <td className="border-r border-slate-200 p-0 text-center align-middle">
@@ -83,10 +209,10 @@ const TradeSheetRow = memo(function TradeSheetRow({
           aria-checked={isWin}
           aria-label={`Mark trade ${row.index + 1} as win`}
           onClick={() => onToggle(row.trade.id, 'win')}
-          className="flex min-h-[48px] w-full items-center justify-center active:scale-95"
+          className="flex min-h-[50px] w-full items-center justify-center active:scale-95"
         >
           <span
-            className={`flex h-7 w-7 items-center justify-center rounded-lg border-[1.5px] sm:h-8 sm:w-8 ${
+            className={`flex h-8 w-8 items-center justify-center rounded-lg border-[1.5px] ${
               isWin
                 ? 'border-[#059669] bg-[#059669] text-white shadow-xs'
                 : 'border-slate-300 bg-white text-transparent'
@@ -104,10 +230,10 @@ const TradeSheetRow = memo(function TradeSheetRow({
           aria-checked={isLoss}
           aria-label={`Mark trade ${row.index + 1} as loss`}
           onClick={() => onToggle(row.trade.id, 'loss')}
-          className="flex min-h-[48px] w-full items-center justify-center active:scale-95"
+          className="flex min-h-[50px] w-full items-center justify-center active:scale-95"
         >
           <span
-            className={`flex h-7 w-7 items-center justify-center rounded-lg border-[1.5px] sm:h-8 sm:w-8 ${
+            className={`flex h-8 w-8 items-center justify-center rounded-lg border-[1.5px] ${
               isLoss
                 ? 'border-[#DC2626] bg-[#DC2626] text-white shadow-xs'
                 : 'border-slate-300 bg-white text-transparent'
@@ -118,25 +244,25 @@ const TradeSheetRow = memo(function TradeSheetRow({
         </button>
       </td>
 
-      <td className="px-2 py-2 text-right align-middle tabular-nums md:border-r md:border-slate-200 md:px-4">
-        <div className="text-[12px] font-semibold leading-tight text-slate-950 whitespace-nowrap sm:text-sm">
+      <td className="border-r border-slate-200 px-4 py-2.5 text-right align-middle tabular-nums">
+        <div className="text-[15px] font-semibold leading-tight text-slate-950 whitespace-nowrap">
           {formatCurrencyAmount(tpDisp, disp)}
         </div>
-        <div className="mt-0.5 text-[10px] font-medium leading-tight text-slate-400 whitespace-nowrap sm:text-xs">
+        <div className="mt-0.5 text-xs font-medium leading-tight text-slate-400 whitespace-nowrap">
           {formatSecondaryConversion(row.tpBase, base, disp, rate)}
         </div>
       </td>
 
-      <td className="hidden px-4 py-2 text-right align-middle tabular-nums md:table-cell">
+      <td className="px-4 py-2.5 text-right align-middle tabular-nums">
         <div
-          className={`text-sm font-semibold whitespace-nowrap ${
-            isWin ? 'text-[#059669]' : isLoss ? 'text-[#DC2626]' : 'text-slate-500'
+          className={`text-[15px] font-bold leading-tight whitespace-nowrap ${
+            isLoss ? 'text-[#DC2626]' : 'text-[#059669]'
           }`}
         >
           {formatCurrencyAmount(endDisp, disp)}
         </div>
-        <div className="text-xs font-medium text-slate-400">
-          {isWin ? 'Win' : isLoss ? 'Loss' : 'Projected win'}
+        <div className="mt-0.5 text-xs font-medium leading-tight text-slate-400 whitespace-nowrap">
+          {isWin ? 'After win' : isLoss ? 'After loss' : `After +${profitPct}%`}
         </div>
       </td>
     </tr>
@@ -152,13 +278,18 @@ interface PlannerTabProps {
   rateUpdatedAt: string | null;
   rateError: string | null;
   onRefreshRate: () => void;
-  onUpdateAccount: (patch: Partial<TradingAccount> & { tradeCount?: number }) => void;
+  onUpdateAccount: (
+    patch: Partial<TradingAccount> & { tradeCount?: number },
+    immediate?: boolean,
+  ) => void;
   onToggleTradeOutcome: (tradeId: string, target: TradeOutcome) => void;
   onResetTicks: () => void;
   onResetAll: () => void;
   onRestoreStore: (nextStore: JournalStore) => void;
   onOpenTradeLogic: (tradeId: string) => void;
 }
+
+type NumericFieldKey = 'capital' | 'trades' | 'profit' | 'loss' | 'tp' | 'rate';
 
 export function PlannerTab({
   account,
@@ -177,6 +308,7 @@ export function PlannerTab({
   onOpenTradeLogic,
 }: PlannerTabProps) {
   const [backupOpen, setBackupOpen] = useState(false);
+  const focusedFieldRef = useRef<NumericFieldKey | null>(null);
 
   const [capitalDraft, setCapitalDraft] = useState(String(account.startingCapital));
   const [tradeCountDraft, setTradeCountDraft] = useState(String(account.trades.length));
@@ -185,12 +317,24 @@ export function PlannerTab({
   const [tpDraft, setTpDraft] = useState(String(account.tpTargetPct));
   const [rateDraft, setRateDraft] = useState(account.usdtInrRate.toFixed(2));
 
-  useEffect(() => setCapitalDraft(String(account.startingCapital)), [account.id, account.startingCapital]);
-  useEffect(() => setTradeCountDraft(String(account.trades.length)), [account.id, account.trades.length]);
-  useEffect(() => setProfitDraft(String(account.profitPct)), [account.id, account.profitPct]);
-  useEffect(() => setLossDraft(String(account.lossPct)), [account.id, account.lossPct]);
-  useEffect(() => setTpDraft(String(account.tpTargetPct)), [account.id, account.tpTargetPct]);
-  useEffect(() => setRateDraft(account.usdtInrRate.toFixed(2)), [account.id, account.usdtInrRate]);
+  useEffect(() => {
+    if (focusedFieldRef.current !== 'capital') setCapitalDraft(String(account.startingCapital));
+  }, [account.id, account.startingCapital]);
+  useEffect(() => {
+    if (focusedFieldRef.current !== 'trades') setTradeCountDraft(String(account.trades.length));
+  }, [account.id, account.trades.length]);
+  useEffect(() => {
+    if (focusedFieldRef.current !== 'profit') setProfitDraft(String(account.profitPct));
+  }, [account.id, account.profitPct]);
+  useEffect(() => {
+    if (focusedFieldRef.current !== 'loss') setLossDraft(String(account.lossPct));
+  }, [account.id, account.lossPct]);
+  useEffect(() => {
+    if (focusedFieldRef.current !== 'tp') setTpDraft(String(account.tpTargetPct));
+  }, [account.id, account.tpTargetPct]);
+  useEffect(() => {
+    if (focusedFieldRef.current !== 'rate') setRateDraft(account.usdtInrRate.toFixed(2));
+  }, [account.id, account.usdtInrRate]);
 
   const disp = account.displayCurrency;
   const base = account.capitalCurrency;
@@ -204,48 +348,108 @@ export function PlannerTab({
     summary.netPnlBase < -0.0001 ? 'text-[#DC2626]' : 'text-[#059669]';
   const netPctSign = summary.netPnlPct < -0.0001 ? '' : '+';
 
+  // Real-time handlers (update UI/table immediately while typing, debounce disk writes)
+  const handleCapitalChange = (raw: string) => {
+    setCapitalDraft(raw);
+    if (raw.trim() === '') return;
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      onUpdateAccount({ startingCapital: parsed }, false);
+    }
+  };
+
+  const handleTradeCountChange = (raw: string) => {
+    setTradeCountDraft(raw);
+    if (raw.trim() === '') return;
+    const parsed = parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= MIN_TRADES) {
+      const clamped = Math.min(MAX_TRADES, parsed);
+      onUpdateAccount({ tradeCount: clamped }, false);
+    }
+  };
+
+  const handleProfitChange = (raw: string) => {
+    setProfitDraft(raw);
+    if (raw.trim() === '') return;
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      onUpdateAccount({ profitPct: parsed }, false);
+    }
+  };
+
+  const handleLossChange = (raw: string) => {
+    setLossDraft(raw);
+    if (raw.trim() === '') return;
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      onUpdateAccount({ lossPct: parsed }, false);
+    }
+  };
+
+  const handleTpChange = (raw: string) => {
+    setTpDraft(raw);
+    if (raw.trim() === '') return;
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      onUpdateAccount({ tpTargetPct: parsed }, false);
+    }
+  };
+
+  const handleRateChange = (raw: string) => {
+    setRateDraft(raw);
+    if (raw.trim() === '') return;
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      onUpdateAccount({ usdtInrRate: Number(parsed.toFixed(4)) }, false);
+    }
+  };
+
   const commitCapital = () => {
+    focusedFieldRef.current = null;
     const parsed = parseFloat(capitalDraft);
     const next = clampNonNegative(parsed, account.startingCapital);
     setCapitalDraft(String(next));
-    if (next !== account.startingCapital) onUpdateAccount({ startingCapital: next });
+    onUpdateAccount({ startingCapital: next }, true);
   };
 
   const commitTradeCount = () => {
+    focusedFieldRef.current = null;
     const parsed = parseInt(tradeCountDraft, 10);
     const next = clampInt(parsed, MIN_TRADES, MAX_TRADES, account.trades.length);
     setTradeCountDraft(String(next));
-    if (next !== account.trades.length) onUpdateAccount({ tradeCount: next });
+    onUpdateAccount({ tradeCount: next }, true);
   };
 
   const commitProfit = () => {
+    focusedFieldRef.current = null;
     const parsed = parseFloat(profitDraft);
     const next = clampNonNegative(parsed, account.profitPct);
     setProfitDraft(String(next));
-    if (next !== account.profitPct) onUpdateAccount({ profitPct: next });
+    onUpdateAccount({ profitPct: next }, true);
   };
 
   const commitLoss = () => {
+    focusedFieldRef.current = null;
     const parsed = parseFloat(lossDraft);
     const next = clampNonNegative(parsed, account.lossPct);
     setLossDraft(String(next));
-    if (next !== account.lossPct) onUpdateAccount({ lossPct: next });
+    onUpdateAccount({ lossPct: next }, true);
   };
 
   const commitTp = () => {
+    focusedFieldRef.current = null;
     const parsed = parseFloat(tpDraft);
     const next = clampNonNegative(parsed, account.tpTargetPct);
     setTpDraft(String(next));
-    if (next !== account.tpTargetPct) onUpdateAccount({ tpTargetPct: next });
+    onUpdateAccount({ tpTargetPct: next }, true);
   };
 
   const commitRate = () => {
+    focusedFieldRef.current = null;
     const parsed = parseFloat(rateDraft);
     const next = Number.isFinite(parsed) && parsed > 0 ? Number(parsed.toFixed(2)) : rate;
     setRateDraft(next.toFixed(2));
-    if (Math.abs(next - account.usdtInrRate) > 0.001) {
-      onUpdateAccount({ usdtInrRate: next });
-    }
+    onUpdateAccount({ usdtInrRate: next }, true);
   };
 
   const rateUpdatedLabel = useMemo(() => {
@@ -501,7 +705,8 @@ export function PlannerTab({
                   min={0}
                   step="any"
                   value={capitalDraft}
-                  onChange={(e) => setCapitalDraft(e.target.value)}
+                  onFocus={() => { focusedFieldRef.current = 'capital'; }}
+                  onChange={(e) => handleCapitalChange(e.target.value)}
                   onBlur={commitCapital}
                   onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                   className="min-h-[44px] w-full flex-1 rounded-xl border border-slate-200 bg-slate-50/80 px-3 text-sm font-semibold text-slate-950 tabular-nums focus:border-blue-500 focus:bg-white"
@@ -539,7 +744,8 @@ export function PlannerTab({
                   max={MAX_TRADES}
                   step={1}
                   value={tradeCountDraft}
-                  onChange={(e) => setTradeCountDraft(e.target.value)}
+                  onFocus={() => { focusedFieldRef.current = 'trades'; }}
+                  onChange={(e) => handleTradeCountChange(e.target.value)}
                   onBlur={commitTradeCount}
                   onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3 text-sm font-semibold text-slate-950 tabular-nums focus:border-blue-500 focus:bg-white"
@@ -560,7 +766,8 @@ export function PlannerTab({
                   min={0}
                   step="any"
                   value={profitDraft}
-                  onChange={(e) => setProfitDraft(e.target.value)}
+                  onFocus={() => { focusedFieldRef.current = 'profit'; }}
+                  onChange={(e) => handleProfitChange(e.target.value)}
                   onBlur={commitProfit}
                   onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3 text-sm font-semibold text-slate-950 tabular-nums focus:border-blue-500 focus:bg-white"
@@ -583,7 +790,8 @@ export function PlannerTab({
                   min={0}
                   step="any"
                   value={lossDraft}
-                  onChange={(e) => setLossDraft(e.target.value)}
+                  onFocus={() => { focusedFieldRef.current = 'loss'; }}
+                  onChange={(e) => handleLossChange(e.target.value)}
                   onBlur={commitLoss}
                   onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3 text-sm font-semibold text-slate-950 tabular-nums focus:border-blue-500 focus:bg-white"
@@ -604,7 +812,8 @@ export function PlannerTab({
                   min={0}
                   step="any"
                   value={tpDraft}
-                  onChange={(e) => setTpDraft(e.target.value)}
+                  onFocus={() => { focusedFieldRef.current = 'tp'; }}
+                  onChange={(e) => handleTpChange(e.target.value)}
                   onBlur={commitTp}
                   onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3 text-sm font-semibold text-slate-950 tabular-nums focus:border-blue-500 focus:bg-white"
@@ -650,7 +859,8 @@ export function PlannerTab({
                   min={1}
                   step="any"
                   value={rateDraft}
-                  onChange={(e) => setRateDraft(e.target.value)}
+                  onFocus={() => { focusedFieldRef.current = 'rate'; }}
+                  onChange={(e) => handleRateChange(e.target.value)}
                   onBlur={commitRate}
                   onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3 text-sm font-semibold text-slate-950 tabular-nums focus:border-blue-500 focus:bg-white"
@@ -673,7 +883,8 @@ export function PlannerTab({
                   min={1}
                   step="any"
                   value={rateDraft}
-                  onChange={(e) => setRateDraft(e.target.value)}
+                  onFocus={() => { focusedFieldRef.current = 'rate'; }}
+                  onChange={(e) => handleRateChange(e.target.value)}
                   onBlur={commitRate}
                   onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3 text-sm font-semibold text-slate-950 tabular-nums focus:border-blue-500 focus:bg-white"
@@ -737,31 +948,63 @@ export function PlannerTab({
           </span>
         </div>
 
-        <div className="w-full overflow-x-auto">
+        {/* Mobile: roomy 5-col main line + dedicated full-width End Bal row for crisp readability */}
+        <div className="md:hidden">
+          <div className="grid grid-cols-[34px_minmax(0,1.15fr)_42px_42px_minmax(0,1fr)] border-b border-slate-200 bg-slate-50/70 text-[11px] font-bold text-slate-700">
+            <div className="border-r border-slate-200 px-0.5 py-2.5 text-center">#</div>
+            <div className="border-r border-slate-200 px-2 py-2.5 text-right">Start</div>
+            <div className="border-r border-slate-200 px-0.5 py-2.5 text-center text-[#059669]">
+              ✓
+            </div>
+            <div className="border-r border-slate-200 px-0.5 py-2.5 text-center text-[#DC2626]">
+              ✗
+            </div>
+            <div className="px-2 py-2.5 text-right whitespace-nowrap">
+              TP {account.tpTargetPct}%
+            </div>
+          </div>
+          <div>
+            {summary.rows.map((row) => (
+              <MobileTradeSheetRow
+                key={row.trade.id}
+                row={row}
+                base={base}
+                disp={disp}
+                rate={rate}
+                profitPct={account.profitPct}
+                onToggle={onToggleTradeOutcome}
+                onOpenLogic={onOpenTradeLogic}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Desktop: spacious 6-column table */}
+        <div className="hidden w-full overflow-x-auto md:block">
           <table className="w-full border-collapse table-fixed">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/40 text-left text-[11px] font-bold text-slate-700 sm:text-xs">
-                <th className="w-[42px] border-r border-slate-200 px-1 py-2.5 text-center md:w-[80px] md:px-3">
-                  Trade
+              <tr className="border-b border-slate-200 bg-slate-50/40 text-left text-xs font-bold text-slate-700">
+                <th className="w-[70px] border-r border-slate-200 px-3 py-2.5 text-center">
+                  #
                 </th>
-                <th className="w-[92px] border-r border-slate-200 px-2 py-2.5 text-right md:w-[22%] md:px-4">
+                <th className="w-[21%] border-r border-slate-200 px-4 py-2.5 text-right">
                   Start
                 </th>
-                <th className="w-[48px] border-r border-slate-200 px-0.5 py-2.5 text-center md:w-[100px] md:px-3">
+                <th className="w-[92px] border-r border-slate-200 px-3 py-2.5 text-center">
                   <span className="inline-flex items-center justify-center gap-0.5 text-[#059669]">
                     <span aria-hidden="true">✓</span> Win
                   </span>
                 </th>
-                <th className="w-[48px] border-r border-slate-200 px-0.5 py-2.5 text-center md:w-[100px] md:px-3">
+                <th className="w-[92px] border-r border-slate-200 px-3 py-2.5 text-center">
                   <span className="inline-flex items-center justify-center gap-0.5 text-[#DC2626]">
                     <span aria-hidden="true">✗</span> Loss
                   </span>
                 </th>
-                <th className="border-r-0 px-2 py-2.5 text-right md:w-[24%] md:border-r md:border-slate-200 md:px-4">
-                  TP {account.tpTargetPct}%
+                <th className="w-[21%] border-r border-slate-200 px-4 py-2.5 text-right">
+                  <span className="whitespace-nowrap">TP {account.tpTargetPct}%</span>
                 </th>
-                <th className="hidden px-4 py-2.5 text-right md:table-cell md:w-[24%]">
-                  End Balance
+                <th className="w-[24%] px-4 py-2.5 text-right">
+                  Balance After Profit
                 </th>
               </tr>
             </thead>
@@ -773,6 +1016,7 @@ export function PlannerTab({
                   base={base}
                   disp={disp}
                   rate={rate}
+                  profitPct={account.profitPct}
                   onToggle={onToggleTradeOutcome}
                   onOpenLogic={onOpenTradeLogic}
                 />
