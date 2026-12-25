@@ -18,28 +18,28 @@ import {
 } from './utils/calculations';
 import { fetchLiveUsdtInrRate, readCachedLiveRate } from './utils/liveRates';
 import {
+  flushDurableMirrors,
   hasStoredLocalJournal,
   hydrateDurableStore,
   loadJournalStore,
+  loadSyncMeta,
   saveJournalStore,
+  saveSyncMeta,
+  type LocalSyncMeta,
 } from './utils/storage';
 import {
   auth,
-  deleteCloudAccount,
   loadCloudJournal,
-  saveActiveAccountPref,
+  loadCloudSyncMeta,
   signInWithGoogle,
   signOutUser,
-  subscribeCloudJournal,
   syncFullStoreToCloud,
-  upsertCloudAccount,
 } from './lib/firebase';
-import { mergeJournals } from './lib/syncMerge';
 import { PlannerTab } from './components/PlannerTab';
 import { LogicTab } from './components/LogicTab';
 import { AccountsTab } from './components/AccountsTab';
 import { ConfirmDialog } from './components/ConfirmDialog';
-import { BackupModal } from './components/BackupModal';
+import { BackupModal, type CloudSummaryStats } from './components/BackupModal';
 
 interface PendingConfirm {
   title: string;
@@ -66,28 +66,37 @@ export default function App() {
   const [undoBanner, setUndoBanner] = useState<UndoBanner | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // Firebase Auth & Cloud Sync state
+  // Firebase Auth & One-Tap Sync state (no onSnapshot, no auto-upload during edits)
+  const initialSyncMeta = useMemo(() => loadSyncMeta(), []);
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
-  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudAction, setCloudAction] = useState<'sync' | 'pull' | 'check' | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
-  const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<string | null>(null);
-  const knownCloudIdsRef = useRef<Set<string>>(new Set());
-  const cloudHydratedRef = useRef(false);
-  const dirtyAccountIdsRef = useRef<Set<string>>(new Set());
-  const activePrefDirtyRef = useRef(false);
-  const syncTimerRef = useRef<number | null>(null);
-  const localSaveTimerRef = useRef<number | null>(null);
-  const inFlightFlushRef = useRef(false);
-  const needsReflushRef = useRef(false);
-  const unsubCloudRef = useRef<(() => void) | null>(null);
+  const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<string | null>(
+    initialSyncMeta.syncedAt,
+  );
+  const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState<boolean>(initialSyncMeta.dirty);
+  const [cloudAhead, setCloudAhead] = useState(false);
+  const [cloudStats, setCloudStats] = useState<CloudSummaryStats | null>(null);
+  const syncMetaRef = useRef<LocalSyncMeta>(initialSyncMeta);
   const userRef = useRef<User | null>(null);
-  const localEditedRef = useRef(false);
-  const hydratePromiseRef = useRef<Promise<void> | null>(null);
+  const lastCheckAtRef = useRef<number>(0);
+  const cloudAheadRef = useRef(false);
+  cloudAheadRef.current = cloudAhead;
+  const cloudSyncing = cloudAction === 'sync' || cloudAction === 'pull';
+  const cloudReqGenRef = useRef(0);
+  const localSaveTimerRef = useRef<number | null>(null);
   const tradeCountStashRef = useRef<{ accountId: string; trades: TradeRecord[] } | null>(null);
   const storeRef = useRef<JournalStore>(store);
   storeRef.current = store;
+
+  const updateSyncMeta = useCallback((next: LocalSyncMeta) => {
+    syncMetaRef.current = next;
+    saveSyncMeta(next);
+    setHasUnsyncedChanges(next.dirty);
+    if (next.syncedAt) setCloudLastSyncedAt(next.syncedAt);
+  }, []);
 
   // Live USDT/INR rate state (instant cached boot for zero wait inside APK)
   const cachedRate = useMemo(() => readCachedLiveRate(), []);
@@ -107,12 +116,7 @@ export default function App() {
       isMountedRef.current = false;
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
-      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
       if (localSaveTimerRef.current) window.clearTimeout(localSaveTimerRef.current);
-      if (unsubCloudRef.current) {
-        unsubCloudRef.current();
-        unsubCloudRef.current = null;
-      }
     };
   }, []);
 
@@ -126,6 +130,7 @@ export default function App() {
   const hadLocalAtBootRef = useRef<boolean>(hasStoredLocalJournal());
   const durableReadyRef = useRef<boolean>(hadLocalAtBootRef.current);
 
+  const hydratePromiseRef = useRef<Promise<void> | null>(null);
   useEffect(() => {
     let active = true;
     const p = hydrateDurableStore(storeRef.current, hadLocalAtBootRef.current).then((recovered) => {
@@ -165,317 +170,221 @@ export default function App() {
       if (localSaveTimerRef.current) window.clearTimeout(localSaveTimerRef.current);
       localSaveTimerRef.current = window.setTimeout(() => {
         flushLocalSave(storeRef.current);
-      }, 280);
+      }, 220);
     },
     [flushLocalSave],
   );
 
-  const flushCloudNow = useCallback(async (uid: string) => {
-    if (syncTimerRef.current) {
-      window.clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = null;
-    }
-    if (!cloudHydratedRef.current) return;
-    if (inFlightFlushRef.current) {
-      needsReflushRef.current = true;
-      return;
-    }
-
-    const dirtyIds = Array.from(dirtyAccountIdsRef.current);
-    const prefDirty = activePrefDirtyRef.current;
-    if (dirtyIds.length === 0 && !prefDirty) return;
-
-    dirtyAccountIdsRef.current.clear();
-    activePrefDirtyRef.current = false;
-    inFlightFlushRef.current = true;
-    if (isMountedRef.current) setCloudSyncing(true);
-
-    const failedIds: string[] = [];
-    let prefFailed = false;
-
-    try {
-      const snapshot = storeRef.current;
-      for (const id of dirtyIds) {
-        const acc = snapshot.accounts.find((a) => a.id === id);
-        if (!acc) continue;
-        try {
-          await upsertCloudAccount(uid, acc, knownCloudIdsRef.current);
-        } catch {
-          failedIds.push(id);
-        }
-      }
-      if (prefDirty && snapshot.activeAccountId) {
-        try {
-          await saveActiveAccountPref(uid, snapshot.activeAccountId);
-        } catch {
-          prefFailed = true;
-        }
-      }
-
-      if (failedIds.length > 0 || prefFailed) {
-        for (const id of failedIds) dirtyAccountIdsRef.current.add(id);
-        if (prefFailed) activePrefDirtyRef.current = true;
-        if (isMountedRef.current) {
-          setCloudError('Offline or sync interrupted — pending changes will auto-upload.');
-        }
-      } else if (isMountedRef.current) {
-        setCloudLastSyncedAt(new Date().toISOString());
-        setCloudError(null);
-      }
-    } finally {
-      inFlightFlushRef.current = false;
-      if (isMountedRef.current) setCloudSyncing(false);
-      // If user made another edit while upload was running, flush it immediately
-      if (
-        needsReflushRef.current &&
-        (dirtyAccountIdsRef.current.size > 0 || activePrefDirtyRef.current)
-      ) {
-        needsReflushRef.current = false;
-        if (failedIds.length === 0 && !prefFailed && userRef.current?.uid === uid) {
-          void flushCloudNow(uid);
-        }
-      } else {
-        needsReflushRef.current = false;
-      }
-    }
-  }, []);
-
-  const scheduleCloudFlush = useCallback(
-    (uid: string, immediate = false) => {
-      if (!cloudHydratedRef.current) return;
-      if (immediate) {
-        void flushCloudNow(uid);
-        return;
-      }
-      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = window.setTimeout(() => {
-        void flushCloudNow(uid);
-      }, 300);
-    },
-    [flushCloudNow],
-  );
-
-  // Flush local AND cloud immediately whenever app goes to background, closes, or comes back online
+  // Flush local phone storage (and debounced IndexedDB / native mirrors) on hide/exit — NEVER auto-uploads to cloud
   useEffect(() => {
-    const flushAll = () => {
+    const flushLocalAll = () => {
       flushLocalSave(storeRef.current);
-      if (userRef.current && cloudHydratedRef.current) {
-        void flushCloudNow(userRef.current.uid);
-      }
+      flushDurableMirrors();
     };
     const onHidden = () => {
       if (document.visibilityState === 'hidden') {
-        flushAll();
-      }
-    };
-    const onOnline = () => {
-      if (userRef.current && cloudHydratedRef.current) {
-        void flushCloudNow(userRef.current.uid);
+        flushLocalAll();
       }
     };
     document.addEventListener('visibilitychange', onHidden);
-    window.addEventListener('pagehide', flushAll);
-    window.addEventListener('beforeunload', flushAll);
-    window.addEventListener('online', onOnline);
+    window.addEventListener('pagehide', flushLocalAll);
+    window.addEventListener('beforeunload', flushLocalAll);
     return () => {
       document.removeEventListener('visibilitychange', onHidden);
-      window.removeEventListener('pagehide', flushAll);
-      window.removeEventListener('beforeunload', flushAll);
-      window.removeEventListener('online', onOnline);
+      window.removeEventListener('pagehide', flushLocalAll);
+      window.removeEventListener('beforeunload', flushLocalAll);
     };
-  }, [flushLocalSave, flushCloudNow]);
+  }, [flushLocalSave]);
 
-  // Listen for Firebase Auth state changes, safely merge latest edits, and attach live onSnapshot sync
-  useEffect(() => {
-    let activeAuthGen = 0;
+  const applyCloudSnapshot = useCallback(
+    (
+      uid: string,
+      accounts: TradingAccount[],
+      activeAccountId: string | null,
+      syncVersion: string | null,
+    ) => {
+      const nextActiveId =
+        activeAccountId && accounts.some((a) => a.id === activeAccountId)
+          ? activeAccountId
+          : accounts[0].id;
+      const now = new Date().toISOString();
+      const nextStore: JournalStore = {
+        version: 1,
+        activeAccountId: nextActiveId,
+        accounts,
+        lastSavedAt: now,
+      };
+      storeRef.current = nextStore;
+      setStore(nextStore);
+      scheduleLocalSave(nextStore, true);
+      flushDurableMirrors();
 
-    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
-      const authGen = ++activeAuthGen;
-      if (unsubCloudRef.current) {
-        unsubCloudRef.current();
-        unsubCloudRef.current = null;
+      setCloudStats({
+        accountCount: accounts.length,
+        tradeCount: accounts.reduce((sum, a) => sum + a.trades.length, 0),
+        checkedAt: now,
+      });
+      setCloudAhead(false);
+      updateSyncMeta({
+        uid,
+        syncVersion,
+        syncedAt: now,
+        dirty: false,
+      });
+    },
+    [scheduleLocalSave, updateSyncMeta],
+  );
+
+  /**
+   * Single tiny doc check on users/{uid}.
+   * - If another device tapped Sync and this device has no unsynced local edits -> auto-pulls exact 1:1 copy!
+   * - If this device ALSO has unsynced local edits -> sets cloudAhead=true (never silently overwrites local edits).
+   * - Zero onSnapshot listeners, zero auto-uploads.
+   */
+  const checkCloudAndAutoPull = useCallback(
+    async (uid: string, refreshStatsEvenIfSame = false) => {
+      const reqGen = ++cloudReqGenRef.current;
+      lastCheckAtRef.current = Date.now();
+      if (isMountedRef.current) {
+        setCloudAction((prev) => (prev === 'sync' || prev === 'pull' ? prev : 'check'));
+        setCloudError(null);
       }
 
+      try {
+        if (hydratePromiseRef.current) {
+          await hydratePromiseRef.current;
+        }
+        if (!isMountedRef.current || reqGen !== cloudReqGenRef.current) return;
+
+        const meta = await loadCloudSyncMeta(uid);
+        if (!isMountedRef.current || reqGen !== cloudReqGenRef.current) return;
+
+        if (!meta.exists) {
+          setCloudStats({
+            accountCount: 0,
+            tradeCount: 0,
+            checkedAt: new Date().toISOString(),
+          });
+          setCloudAhead(false);
+          return;
+        }
+
+        const remoteVersion = meta.syncVersion ?? 'legacy';
+        const localMeta = syncMetaRef.current;
+        const alreadyUpToDate =
+          localMeta.uid === uid && localMeta.syncVersion === remoteVersion;
+
+        if (alreadyUpToDate) {
+          setCloudAhead(false);
+          if (refreshStatsEvenIfSame) {
+            const loaded = await loadCloudJournal(uid);
+            if (!isMountedRef.current || reqGen !== cloudReqGenRef.current) return;
+            setCloudStats({
+              accountCount: loaded.accounts.length,
+              tradeCount: loaded.accounts.reduce((sum, a) => sum + a.trades.length, 0),
+              checkedAt: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
+        // Another device pushed a newer Sync! Fetch the exact cloud snapshot once.
+        const loaded = await loadCloudJournal(uid);
+        if (!isMountedRef.current || reqGen !== cloudReqGenRef.current) return;
+
+        setCloudStats({
+          accountCount: loaded.accounts.length,
+          tradeCount: loaded.accounts.reduce((sum, a) => sum + a.trades.length, 0),
+          checkedAt: new Date().toISOString(),
+        });
+
+        if (loaded.accounts.length === 0) {
+          setCloudAhead(false);
+          return;
+        }
+
+        if (!syncMetaRef.current.dirty) {
+          applyCloudSnapshot(
+            uid,
+            loaded.accounts,
+            loaded.activeAccountId,
+            loaded.syncVersion ?? remoteVersion,
+          );
+          showToast('Updated from latest Sync.');
+        } else {
+          const wasAhead = cloudAheadRef.current;
+          setCloudAhead(true);
+          if (!wasAhead) {
+            showToast('Newer Sync found in Cloud.');
+          }
+        }
+      } catch {
+        if (!isMountedRef.current || reqGen !== cloudReqGenRef.current) return;
+        setCloudError('Could not reach cloud right now. Local phone data is safe.');
+      } finally {
+        if (isMountedRef.current && reqGen === cloudReqGenRef.current) {
+          setCloudAction((prev) => (prev === 'check' ? null : prev));
+        }
+      }
+    },
+    [applyCloudSnapshot, showToast],
+  );
+
+  // Listen for Firebase Auth state changes — checks once via single doc read, never auto-uploads
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      cloudReqGenRef.current += 1;
       userRef.current = nextUser;
       setUser(nextUser);
       setAuthReady(true);
 
       if (!nextUser) {
-        cloudHydratedRef.current = false;
-        knownCloudIdsRef.current = new Set();
-        dirtyAccountIdsRef.current.clear();
-        activePrefDirtyRef.current = false;
+        setCloudStats(null);
+        setCloudAhead(false);
+        setCloudAction(null);
+        setCloudError(null);
         return;
       }
 
-      setCloudSyncing(true);
-      setCloudError(null);
-
-      try {
-        // Ensure any IndexedDB / Capacitor Preferences recovery finishes before merging
-        if (hydratePromiseRef.current) {
-          await hydratePromiseRef.current;
-        }
-        if (!isMountedRef.current || authGen !== activeAuthGen) return;
-
-        const loaded = await loadCloudJournal(nextUser.uid);
-        if (!isMountedRef.current || authGen !== activeAuthGen) return;
-
-        knownCloudIdsRef.current = new Set(loaded.accounts.map((a) => a.id));
-
-        const localWasPersisted = hadLocalAtBootRef.current || localEditedRef.current;
-        const merge = mergeJournals(
-          storeRef.current,
-          loaded.accounts,
-          loaded.activeAccountId,
-          localWasPersisted,
-        );
-
-        storeRef.current = merge.mergedStore;
-        setStore(merge.mergedStore);
-        scheduleLocalSave(merge.mergedStore, true);
-
-        // Immediately upload any newer local edits or local-only accounts
-        for (const acc of merge.accountsToUpload) {
-          await upsertCloudAccount(nextUser.uid, acc, knownCloudIdsRef.current);
-        }
-        if (merge.shouldUploadActivePref && merge.mergedStore.activeAccountId) {
-          await saveActiveAccountPref(nextUser.uid, merge.mergedStore.activeAccountId);
-        }
-
-        if (!isMountedRef.current || authGen !== activeAuthGen) return;
-        cloudHydratedRef.current = true;
-        setCloudLastSyncedAt(new Date().toISOString());
-
-        // Attach real-time cross-device listeners
-        unsubCloudRef.current = subscribeCloudJournal(nextUser.uid, {
-          onAccounts: (remoteAccounts, meta) => {
-            if (!isMountedRef.current || authGen !== activeAuthGen) return;
-            if (meta.hasPendingWrites || inFlightFlushRef.current) return;
-
-            const current = storeRef.current;
-            const remoteById = new Map(remoteAccounts.map((a) => [a.id, a]));
-            const nextKnown = new Set<string>(remoteAccounts.map((a) => a.id));
-            // Keep locally dirty new accounts in knownCloudIds tracking only when confirmed
-            knownCloudIdsRef.current = nextKnown;
-
-            let changed = false;
-            const nextAccounts: TradingAccount[] = [];
-
-            for (const remoteAcc of remoteAccounts) {
-              if (dirtyAccountIdsRef.current.has(remoteAcc.id)) {
-                const localPending = current.accounts.find((a) => a.id === remoteAcc.id);
-                nextAccounts.push(localPending ?? remoteAcc);
-                continue;
-              }
-              const localAcc = current.accounts.find((a) => a.id === remoteAcc.id);
-              if (!localAcc) {
-                nextAccounts.push(remoteAcc);
-                changed = true;
-                continue;
-              }
-              const remoteMs = Date.parse(remoteAcc.updatedAt) || 0;
-              const localMs = Date.parse(localAcc.updatedAt) || 0;
-              if (
-                remoteMs > localMs ||
-                (remoteMs === localMs && JSON.stringify(remoteAcc) !== JSON.stringify(localAcc))
-              ) {
-                nextAccounts.push(remoteAcc);
-                changed = true;
-              } else {
-                nextAccounts.push(localAcc);
-              }
-            }
-
-            // Retain any brand-new local accounts still queued for upload
-            for (const localAcc of current.accounts) {
-              if (!remoteById.has(localAcc.id)) {
-                if (dirtyAccountIdsRef.current.has(localAcc.id)) {
-                  nextAccounts.push(localAcc);
-                } else {
-                  changed = true;
-                }
-              }
-            }
-
-            if (nextAccounts.length === 0) return;
-
-            if (changed) {
-              nextAccounts.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-              const nextActiveId = nextAccounts.some((a) => a.id === current.activeAccountId)
-                ? current.activeAccountId
-                : nextAccounts[0].id;
-              const updated: JournalStore = {
-                version: 1,
-                activeAccountId: nextActiveId,
-                accounts: nextAccounts,
-                lastSavedAt: new Date().toISOString(),
-              };
-              storeRef.current = updated;
-              setStore(updated);
-              scheduleLocalSave(updated, true);
-            }
-
-            if (!meta.fromCache) {
-              setCloudLastSyncedAt(new Date().toISOString());
-              setCloudError(null);
-            }
-          },
-          onActiveAccountId: (remoteActiveId, meta) => {
-            if (!isMountedRef.current || authGen !== activeAuthGen) return;
-            if (meta.hasPendingWrites || activePrefDirtyRef.current || inFlightFlushRef.current) {
-              return;
-            }
-            const current = storeRef.current;
-            if (
-              remoteActiveId !== current.activeAccountId &&
-              current.accounts.some((a) => a.id === remoteActiveId)
-            ) {
-              const updated: JournalStore = {
-                ...current,
-                activeAccountId: remoteActiveId,
-                lastSavedAt: new Date().toISOString(),
-              };
-              storeRef.current = updated;
-              setStore(updated);
-              scheduleLocalSave(updated, true);
-            }
-          },
-          onError: () => {
-            if (!isMountedRef.current || authGen !== activeAuthGen) return;
-            setCloudError('Live sync paused — changes remain saved locally and will retry.');
-          },
-        });
-      } catch {
-        if (!isMountedRef.current || authGen !== activeAuthGen) return;
-        setCloudError('Could not load cloud data right now. Local copy is active.');
-      } finally {
-        if (isMountedRef.current && authGen === activeAuthGen) setCloudSyncing(false);
-      }
+      void checkCloudAndAutoPull(nextUser.uid, true);
     });
-    return () => {
-      unsubscribe();
-      if (unsubCloudRef.current) {
-        unsubCloudRef.current();
-        unsubCloudRef.current = null;
-      }
-    };
-  }, [scheduleLocalSave]);
+    return () => unsubscribe();
+  }, [checkCloudAndAutoPull]);
 
-  const markAccountDirty = useCallback(
-    (accountId: string, alsoActivePref = false, immediate = false) => {
-      localEditedRef.current = true;
-      if (!userRef.current) return;
-      dirtyAccountIdsRef.current.add(accountId);
-      if (alsoActivePref) activePrefDirtyRef.current = true;
-      scheduleCloudFlush(userRef.current.uid, immediate);
-    },
-    [scheduleCloudFlush],
-  );
+  // Also check once when returning to the app on another device (throttled to 5s, single tiny doc read)
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      const currentUser = userRef.current;
+      if (!currentUser || cloudSyncingRef.current) return;
+      if (Date.now() - lastCheckAtRef.current < 5000) return;
+      void checkCloudAndAutoPull(currentUser.uid, false);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [checkCloudAndAutoPull]);
+
+  // Check cloud state ONLY when the Sync modal transitions from closed -> open
+  const cloudSyncingRef = useRef(cloudSyncing);
+  cloudSyncingRef.current = cloudSyncing;
+  const wasBackupOpenRef = useRef(false);
+  useEffect(() => {
+    const justOpened = backupModalOpen && !wasBackupOpenRef.current;
+    wasBackupOpenRef.current = backupModalOpen;
+    if (justOpened && user && !cloudSyncingRef.current) {
+      void checkCloudAndAutoPull(user.uid, true);
+    }
+  }, [backupModalOpen, user, checkCloudAndAutoPull]);
 
   const commitStore = useCallback(
-    (updater: (prev: JournalStore) => JournalStore, immediateSave = false) => {
-      localEditedRef.current = true;
+    (
+      updater: (prev: JournalStore) => JournalStore,
+      immediateSave = false,
+      isUserEdit = true,
+    ) => {
+      if (isUserEdit && !syncMetaRef.current.dirty) {
+        updateSyncMeta({ ...syncMetaRef.current, dirty: true });
+      }
       setStore((prev) => {
         const next: JournalStore = {
           ...updater(prev),
@@ -486,7 +395,7 @@ export default function App() {
         return next;
       });
     },
-    [scheduleLocalSave],
+    [scheduleLocalSave, updateSyncMeta],
   );
 
   const activeAccount = useMemo(
@@ -541,9 +450,8 @@ export default function App() {
         }),
         immediate,
       );
-      markAccountDirty(targetId, false, immediate);
     },
-    [commitStore, markAccountDirty],
+    [commitStore],
   );
 
   // Bulletproof live rate refresh (skips redundant store writes when price unchanged)
@@ -560,7 +468,6 @@ export default function App() {
         setRateUpdatedAt(result.fetchedAt);
         setRateError(null);
 
-        const changedIds: string[] = [];
         const current = storeRef.current;
         const hasChange = current.accounts.some(
           (acc) =>
@@ -574,9 +481,6 @@ export default function App() {
               ...prev,
               accounts: prev.accounts.map((acc) => {
                 if (acc.id === prev.activeAccountId || acc.autoUpdateRate) {
-                  if (Math.abs(acc.usdtInrRate - result.rate) > 0.001) {
-                    changedIds.push(acc.id);
-                  }
                   return {
                     ...acc,
                     usdtInrRate: result.rate,
@@ -587,10 +491,8 @@ export default function App() {
               }),
             }),
             false,
+            false,
           );
-          if (!silent && changedIds.length > 0) {
-            for (const id of changedIds) markAccountDirty(id);
-          }
         }
 
         if (!silent) {
@@ -604,7 +506,7 @@ export default function App() {
         if (isMountedRef.current) setRateLoading(false);
       }
     },
-    [commitStore, markAccountDirty, showToast],
+    [commitStore, showToast],
   );
 
   const refreshRef = useRef(refreshLiveRate);
@@ -678,42 +580,105 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     try {
-      if (userRef.current && cloudHydratedRef.current) {
-        await flushCloudNow(userRef.current.uid);
-      }
-      if (unsubCloudRef.current) {
-        unsubCloudRef.current();
-        unsubCloudRef.current = null;
-      }
       await signOutUser();
+      setCloudStats(null);
+      setCloudAhead(false);
+      setCloudAction(null);
+      setCloudError(null);
       setBackupModalOpen(false);
       showToast('Signed out.');
     } catch {
       setCloudError('Could not sign out right now.');
     }
-  }, [flushCloudNow, showToast]);
+  }, [showToast]);
 
-  const handleManualSync = useCallback(async () => {
-    if (!user) return;
-    setCloudSyncing(true);
+  const handleSyncNow = useCallback(async () => {
+    if (!user || cloudSyncing) return;
+    cloudReqGenRef.current += 1;
+    flushLocalSave(storeRef.current);
+    flushDurableMirrors();
+    setCloudAction('sync');
     setCloudError(null);
     try {
-      const nextKnown = await syncFullStoreToCloud(
-        user.uid,
-        storeRef.current,
-        knownCloudIdsRef.current,
-      );
-      knownCloudIdsRef.current = nextKnown;
-      dirtyAccountIdsRef.current.clear();
-      activePrefDirtyRef.current = false;
-      setCloudLastSyncedAt(new Date().toISOString());
-      showToast('Cloud synced.');
+      const snapshot = storeRef.current;
+      const result = await syncFullStoreToCloud(user.uid, snapshot);
+      const now = new Date().toISOString();
+      setCloudStats({
+        accountCount: snapshot.accounts.length,
+        tradeCount: snapshot.accounts.reduce((sum, a) => sum + a.trades.length, 0),
+        checkedAt: now,
+      });
+      setCloudAhead(false);
+      updateSyncMeta({
+        uid: user.uid,
+        syncVersion: result.syncVersion,
+        syncedAt: now,
+        dirty: false,
+      });
+      lastCheckAtRef.current = Date.now();
+      showToast('Synced to Cloud.');
     } catch {
-      setCloudError('Sync failed. Check connection and try again.');
+      setCloudError('Sync failed. Check your connection and try again.');
     } finally {
-      setCloudSyncing(false);
+      setCloudAction(null);
     }
-  }, [user, showToast]);
+  }, [user, cloudSyncing, flushLocalSave, updateSyncMeta, showToast]);
+
+  const performPullLatest = useCallback(async () => {
+    if (!user) return;
+    cloudReqGenRef.current += 1;
+    setCloudAction('pull');
+    setCloudError(null);
+    setBackupModalOpen(true);
+    try {
+      const loaded = await loadCloudJournal(user.uid);
+      if (loaded.accounts.length === 0) {
+        setCloudStats({
+          accountCount: 0,
+          tradeCount: 0,
+          checkedAt: new Date().toISOString(),
+        });
+        setCloudAhead(false);
+        setCloudError('No cloud data found yet.');
+        return;
+      }
+
+      applyCloudSnapshot(
+        user.uid,
+        loaded.accounts,
+        loaded.activeAccountId,
+        loaded.syncVersion ?? 'legacy',
+      );
+      lastCheckAtRef.current = Date.now();
+      setBackupModalOpen(false);
+      showToast('Updated from latest Sync.');
+    } catch {
+      setCloudError('Could not load cloud data. Check your connection and try again.');
+    } finally {
+      setCloudAction(null);
+    }
+  }, [user, applyCloudSnapshot, showToast]);
+
+  const handlePullLatest = useCallback(() => {
+    if (!user || cloudSyncing) return;
+    if (!cloudStats || cloudStats.accountCount === 0) {
+      setCloudError('No cloud data found yet.');
+      return;
+    }
+    const localAcc = storeRef.current.accounts.length;
+    const localTr = storeRef.current.accounts.reduce((sum, a) => sum + a.trades.length, 0);
+    setBackupModalOpen(false);
+    setConfirmState({
+      title: 'Load latest from Cloud?',
+      description: `This replaces this phone's unsynced journal (${localAcc} acc · ${localTr} tr) with your latest synced Cloud copy (${cloudStats.accountCount} acc · ${cloudStats.tradeCount} tr).`,
+      confirmLabel: 'Replace phone data',
+      danger: true,
+      onConfirm: () => {
+        setConfirmState(null);
+        void performPullLatest();
+      },
+    });
+  }, [user, cloudSyncing, cloudStats, performPullLatest]);
 
   const handleToggleTradeOutcome = useCallback(
     (tradeId: string, target: TradeOutcome) => {
@@ -736,9 +701,8 @@ export default function App() {
         }),
         true,
       );
-      markAccountDirty(targetId, false, true);
     },
-    [commitStore, markAccountDirty],
+    [commitStore],
   );
 
   const handleUpdateTrade = useCallback(
@@ -768,9 +732,8 @@ export default function App() {
         }),
         false,
       );
-      markAccountDirty(targetId);
     },
-    [commitStore, markAccountDirty],
+    [commitStore],
   );
 
   const handleAddTrade = useCallback(() => {
@@ -794,9 +757,8 @@ export default function App() {
       }),
       true,
     );
-    markAccountDirty(targetId, false, true);
     showToast(`Added Trade #${nextNum}`);
-  }, [commitStore, markAccountDirty, showToast]);
+  }, [commitStore, showToast]);
 
   const handleResetTrade = useCallback(
     (tradeId: string) => {
@@ -835,7 +797,6 @@ export default function App() {
         }),
         true,
       );
-      markAccountDirty(accountId, false, true);
 
       setUndoBanner({
         message: `Reset Trade #${idx + 1} notes.`,
@@ -846,7 +807,7 @@ export default function App() {
       if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
       undoTimerRef.current = window.setTimeout(() => setUndoBanner(null), 6000);
     },
-    [commitStore, markAccountDirty],
+    [commitStore],
   );
 
   const handleUndoResetTrade = useCallback(() => {
@@ -878,11 +839,10 @@ export default function App() {
       }),
       true,
     );
-    markAccountDirty(accountId, false, true);
     setUndoBanner(null);
     if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     showToast('Trade notes restored.');
-  }, [undoBanner, commitStore, markAccountDirty, showToast]);
+  }, [undoBanner, commitStore, showToast]);
 
   const handleResetTicks = useCallback(() => {
     const currentAcc = activeAccount;
@@ -908,12 +868,11 @@ export default function App() {
           }),
           true,
         );
-        markAccountDirty(targetId, false, true);
         setConfirmState(null);
         showToast('All trade ticks reset to Pending.');
       },
     });
-  }, [activeAccount, commitStore, markAccountDirty, showToast]);
+  }, [activeAccount, commitStore, showToast]);
 
   const handleResetAll = useCallback(() => {
     const currentAcc = activeAccount;
@@ -946,12 +905,11 @@ export default function App() {
           }),
           true,
         );
-        markAccountDirty(targetId, false, true);
         setConfirmState(null);
         showToast(`Reset ${currentAcc.name} to defaults.`);
       },
     });
-  }, [activeAccount, commitStore, markAccountDirty, showToast]);
+  }, [activeAccount, commitStore, showToast]);
 
   const handleResetLogic = useCallback(() => {
     const currentAcc = activeAccount;
@@ -985,12 +943,11 @@ export default function App() {
           }),
           true,
         );
-        markAccountDirty(targetId, false, true);
         setConfirmState(null);
         showToast('Cleared all logic & mistakes notes.');
       },
     });
-  }, [activeAccount, commitStore, markAccountDirty, showToast]);
+  }, [activeAccount, commitStore, showToast]);
 
   const handleAddAccount = useCallback(
     (name: string) => {
@@ -1013,10 +970,9 @@ export default function App() {
         }),
         true,
       );
-      markAccountDirty(fresh.id, true, true);
       showToast(`Created "${fresh.name}".`);
     },
-    [activeAccount.usdtInrRate, commitStore, markAccountDirty, showToast],
+    [activeAccount.usdtInrRate, commitStore, showToast],
   );
 
   const handleRenameAccount = useCallback(
@@ -1032,10 +988,9 @@ export default function App() {
         }),
         true,
       );
-      markAccountDirty(accountId, false, true);
       showToast(`Renamed account to "${newName}".`);
     },
-    [commitStore, markAccountDirty, showToast],
+    [commitStore, showToast],
   );
 
   const handleDeleteAccount = useCallback(
@@ -1076,33 +1031,19 @@ export default function App() {
             true,
           );
 
-          if (user && cloudHydratedRef.current) {
-            dirtyAccountIdsRef.current.delete(accountId);
-            knownCloudIdsRef.current.delete(accountId);
-            void deleteCloudAccount(user.uid, accountId).catch(() => {
-              setCloudError('Could not delete from cloud. Try syncing again.');
-            });
-            activePrefDirtyRef.current = true;
-            scheduleCloudFlush(user.uid, true);
-          }
-
           setConfirmState(null);
           showToast(`Deleted "${target.name}".`);
         },
       });
     },
-    [commitStore, user, scheduleCloudFlush, showToast],
+    [commitStore, showToast],
   );
 
   const handleSelectActiveAccount = useCallback(
     (id: string) => {
-      commitStore((prev) => ({ ...prev, activeAccountId: id }), true);
-      if (user && cloudHydratedRef.current) {
-        activePrefDirtyRef.current = true;
-        scheduleCloudFlush(user.uid, true);
-      }
+      commitStore((prev) => ({ ...prev, activeAccountId: id }), true, false);
     },
-    [commitStore, user, scheduleCloudFlush],
+    [commitStore],
   );
 
   const handleOpenTradeLogic = useCallback((tradeId: string) => {
@@ -1150,7 +1091,7 @@ export default function App() {
               : user
                 ? cloudSyncing
                   ? 'Syncing…'
-                  : 'Synced'
+                  : 'Sync'
                 : 'Sign in'}
           </button>
         </div>
@@ -1332,13 +1273,18 @@ export default function App() {
         user={user}
         authLoading={authLoading}
         cloudSyncing={cloudSyncing}
+        cloudAction={cloudAction}
         cloudError={cloudError}
         cloudLastSyncedAt={cloudLastSyncedAt}
-        accountCount={store.accounts.length}
-        tradeCount={store.accounts.reduce((acc, a) => acc + a.trades.length, 0)}
+        hasUnsyncedChanges={hasUnsyncedChanges}
+        cloudAhead={cloudAhead}
+        cloudStats={cloudStats}
+        localAccountCount={store.accounts.length}
+        localTradeCount={store.accounts.reduce((acc, a) => acc + a.trades.length, 0)}
         onSignIn={() => void handleSignIn()}
         onSignOut={() => void handleSignOut()}
-        onSyncNow={() => void handleManualSync()}
+        onSync={() => void handleSyncNow()}
+        onPullLatest={handlePullLatest}
         onClose={() => setBackupModalOpen(false)}
       />
     </div>

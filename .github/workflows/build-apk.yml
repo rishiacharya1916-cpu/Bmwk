@@ -345,7 +345,11 @@ jobs:
           mkdir -p "$HOME/.android"
           KEYSTORE="$HOME/.android/debug.keystore"
           if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE"
+            if ! keytool -list -keystore "$KEYSTORE" -alias androiddebugkey -storepass android -keypass android >/dev/null 2>&1; then
+              echo "::error::ANDROID_DEBUG_KEYSTORE_BASE64 could not be decoded as a valid debug keystore. Re-copy the exact base64 string into GitHub Secrets."
+              exit 1
+            fi
             echo "Restored pinned debug keystore from secret."
           elif [ ! -f "$KEYSTORE" ]; then
             keytool -genkey -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
@@ -353,7 +357,12 @@ jobs:
           FINGERPRINTS="$(keytool -list -v -keystore "$KEYSTORE" -alias androiddebugkey -storepass android -keypass android | grep -E 'SHA1:|SHA256:' | sed 's/^[[:space:]]*//')"
           {
             echo "### Google Sign-In Android Fingerprint"
-            echo "Copy the **SHA1** line below and add it in Firebase Project Settings for package \`com.tradingjournal.app\`:"
+            if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
+              echo "Using **pinned** debug keystore from GitHub Secret \`ANDROID_DEBUG_KEYSTORE_BASE64\` (this SHA-1 will never change)."
+            else
+              echo "Generated a **temporary** debug keystore (SHA-1 changes every build until \`ANDROID_DEBUG_KEYSTORE_BASE64\` is set)."
+            fi
+            echo "Copy the **SHA1** line below and add it in Google Cloud / Firebase for package \`com.tradingjournal.app\`:"
             echo '```'
             echo "$FINGERPRINTS"
             echo '```'

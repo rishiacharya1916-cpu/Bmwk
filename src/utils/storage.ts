@@ -183,9 +183,10 @@ export async function hydrateDurableStore(
   }
 
   if (candidates.length === 0) {
-    // Truly fresh install — persist initial seed once across all layers
+    // Truly fresh install — persist initial seed once across all layers with dirty=false so sign-in auto-pulls Cloud
     if (!hadLocalAtBoot) {
       saveJournalStore(currentLocal);
+      saveSyncMeta({ uid: null, syncVersion: null, syncedAt: null, dirty: false });
     }
     return null;
   }
@@ -206,7 +207,44 @@ export async function hydrateDurableStore(
   return null;
 }
 
-export function saveJournalStore(store: JournalStore): { ok: boolean; error?: string } {
+let mirrorTimer: number | null = null;
+let pendingMirrorSerialized: string | null = null;
+
+function writeDurableMirrorsNow(serialized: string): void {
+  // Layer 2: Asynchronous IndexedDB mirror
+  try {
+    void writeIndexedDb(serialized);
+  } catch {
+    // Ignore IDB errors
+  }
+
+  // Layer 3: Native Capacitor SharedPreferences mirror if running inside Capacitor APK
+  try {
+    const prefs = getCapacitorPreferences();
+    if (prefs) {
+      void prefs.set({ key: STORAGE_KEY, value: serialized }).catch(() => {});
+    }
+  } catch {
+    // Ignore Capacitor errors
+  }
+}
+
+export function flushDurableMirrors(): void {
+  if (mirrorTimer !== null) {
+    window.clearTimeout(mirrorTimer);
+    mirrorTimer = null;
+  }
+  if (pendingMirrorSerialized !== null) {
+    const payload = pendingMirrorSerialized;
+    pendingMirrorSerialized = null;
+    writeDurableMirrorsNow(payload);
+  }
+}
+
+export function saveJournalStore(
+  store: JournalStore,
+  immediateMirror = false,
+): { ok: boolean; error?: string } {
   const payload: JournalStore = {
     ...store,
     version: 1,
@@ -226,7 +264,7 @@ export function saveJournalStore(store: JournalStore): { ok: boolean; error?: st
   let localOk = false;
   let lastError: string | undefined;
 
-  // Layer 1: Synchronous localStorage for instant boot
+  // Layer 1: Synchronous localStorage for instant saves & fast boot
   try {
     window.localStorage.setItem(STORAGE_KEY, serialized);
     localOk = true;
@@ -235,21 +273,15 @@ export function saveJournalStore(store: JournalStore): { ok: boolean; error?: st
       err instanceof Error ? err.message : 'Storage is full or unavailable in this browser.';
   }
 
-  // Layer 2: Asynchronous IndexedDB mirror (runs even if localStorage fails)
-  try {
-    void writeIndexedDb(serialized);
-  } catch {
-    // Ignore IDB errors
-  }
-
-  // Layer 3: Native Capacitor SharedPreferences mirror if running inside Capacitor APK
-  try {
-    const prefs = getCapacitorPreferences();
-    if (prefs) {
-      void prefs.set({ key: STORAGE_KEY, value: serialized }).catch(() => {});
-    }
-  } catch {
-    // Ignore Capacitor errors
+  // Layers 2 & 3: Debounce heavy async mirrors (IndexedDB + native Capacitor Preferences)
+  pendingMirrorSerialized = serialized;
+  if (immediateMirror || !localOk) {
+    flushDurableMirrors();
+  } else {
+    if (mirrorTimer !== null) window.clearTimeout(mirrorTimer);
+    mirrorTimer = window.setTimeout(() => {
+      flushDurableMirrors();
+    }, 600);
   }
 
   return localOk ? { ok: true } : { ok: false, error: lastError };
@@ -262,3 +294,55 @@ export function estimateStorageBytes(store: JournalStore): number {
     return JSON.stringify(store).length;
   }
 }
+
+export const SYNC_META_KEY = 'trading_journal_sync_meta_v1';
+
+export interface LocalSyncMeta {
+  /** Server-authoritative version string from users/{uid}.updatedAt millis */
+  syncVersion: string | null;
+  /** UID that owns syncVersion */
+  uid: string | null;
+  /** Local ISO timestamp of last completed Sync or Cloud pull */
+  syncedAt: string | null;
+  /** True only when user made local edits since last Sync / Cloud pull */
+  dirty: boolean;
+}
+
+const EMPTY_SYNC_META: LocalSyncMeta = {
+  syncVersion: null,
+  uid: null,
+  syncedAt: null,
+  dirty: false,
+};
+
+export function loadSyncMeta(): LocalSyncMeta {
+  try {
+    const raw = window.localStorage.getItem(SYNC_META_KEY);
+    if (!raw) {
+      return {
+        ...EMPTY_SYNC_META,
+        // Existing phone upgrading from earlier build: protect local data until user taps Sync or Load latest.
+        // Fresh second device (no localStorage journal yet): dirty=false so it auto-pulls immediately on sign-in.
+        dirty: hasStoredLocalJournal(),
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<LocalSyncMeta>;
+    return {
+      syncVersion: typeof parsed.syncVersion === 'string' ? parsed.syncVersion : null,
+      uid: typeof parsed.uid === 'string' ? parsed.uid : null,
+      syncedAt: typeof parsed.syncedAt === 'string' ? parsed.syncedAt : null,
+      dirty: Boolean(parsed.dirty),
+    };
+  } catch {
+    return { ...EMPTY_SYNC_META };
+  }
+}
+
+export function saveSyncMeta(meta: LocalSyncMeta): void {
+  try {
+    window.localStorage.setItem(SYNC_META_KEY, JSON.stringify(meta));
+  } catch {
+    // Ignore storage quota/disabled errors
+  }
+}
+

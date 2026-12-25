@@ -302,6 +302,20 @@ export function PlannerTab({
   onOpenTradeLogic,
 }: PlannerTabProps) {
   const focusedFieldRef = useRef<NumericFieldKey | null>(null);
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 768px)').matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   const [capitalDraft, setCapitalDraft] = useState(String(account.startingCapital));
   const [tradeCountDraft, setTradeCountDraft] = useState(String(account.trades.length));
@@ -942,68 +956,24 @@ export function PlannerTab({
         </div>
 
         {/* Mobile: roomy 5-col main line + dedicated full-width End Bal row for crisp readability */}
-        <div className="md:hidden">
-          <div className="grid grid-cols-[34px_minmax(0,1.15fr)_42px_42px_minmax(0,1fr)] border-b border-slate-200 bg-slate-50/70 text-[11px] font-bold text-slate-700">
-            <div className="border-r border-slate-200 px-0.5 py-2.5 text-center">#</div>
-            <div className="border-r border-slate-200 px-2 py-2.5 text-right">Start</div>
-            <div className="border-r border-slate-200 px-0.5 py-2.5 text-center text-[#059669]">
-              ✓
-            </div>
-            <div className="border-r border-slate-200 px-0.5 py-2.5 text-center text-[#DC2626]">
-              ✗
-            </div>
-            <div className="px-2 py-2.5 text-right whitespace-nowrap">
-              TP {account.tpTargetPct}%
-            </div>
-          </div>
+        {!isDesktop ? (
           <div>
-            {summary.rows.map((row) => (
-              <MobileTradeSheetRow
-                key={row.trade.id}
-                row={row}
-                base={base}
-                disp={disp}
-                rate={rate}
-                profitPct={account.profitPct}
-                onToggle={onToggleTradeOutcome}
-                onOpenLogic={onOpenTradeLogic}
-              />
-            ))}
-          </div>
-        </div>
-
-        {/* Desktop: spacious 6-column table */}
-        <div className="hidden w-full overflow-x-auto md:block">
-          <table className="w-full border-collapse table-fixed">
-            <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/40 text-left text-xs font-bold text-slate-700">
-                <th className="w-[70px] border-r border-slate-200 px-3 py-2.5 text-center">
-                  #
-                </th>
-                <th className="w-[21%] border-r border-slate-200 px-4 py-2.5 text-right">
-                  Start
-                </th>
-                <th className="w-[92px] border-r border-slate-200 px-3 py-2.5 text-center">
-                  <span className="inline-flex items-center justify-center gap-0.5 text-[#059669]">
-                    <span aria-hidden="true">✓</span> Win
-                  </span>
-                </th>
-                <th className="w-[92px] border-r border-slate-200 px-3 py-2.5 text-center">
-                  <span className="inline-flex items-center justify-center gap-0.5 text-[#DC2626]">
-                    <span aria-hidden="true">✗</span> Loss
-                  </span>
-                </th>
-                <th className="w-[21%] border-r border-slate-200 px-4 py-2.5 text-right">
-                  <span className="whitespace-nowrap">TP {account.tpTargetPct}%</span>
-                </th>
-                <th className="w-[24%] px-4 py-2.5 text-right">
-                  Balance After Profit
-                </th>
-              </tr>
-            </thead>
-            <tbody>
+            <div className="grid grid-cols-[34px_minmax(0,1.15fr)_42px_42px_minmax(0,1fr)] border-b border-slate-200 bg-slate-50/70 text-[11px] font-bold text-slate-700">
+              <div className="border-r border-slate-200 px-0.5 py-2.5 text-center">#</div>
+              <div className="border-r border-slate-200 px-2 py-2.5 text-right">Start</div>
+              <div className="border-r border-slate-200 px-0.5 py-2.5 text-center text-[#059669]">
+                ✓
+              </div>
+              <div className="border-r border-slate-200 px-0.5 py-2.5 text-center text-[#DC2626]">
+                ✗
+              </div>
+              <div className="px-2 py-2.5 text-right whitespace-nowrap">
+                TP {account.tpTargetPct}%
+              </div>
+            </div>
+            <div>
               {summary.rows.map((row) => (
-                <TradeSheetRow
+                <MobileTradeSheetRow
                   key={row.trade.id}
                   row={row}
                   base={base}
@@ -1014,9 +984,54 @@ export function PlannerTab({
                   onOpenLogic={onOpenTradeLogic}
                 />
               ))}
-            </tbody>
-          </table>
-        </div>
+            </div>
+          </div>
+        ) : (
+          <div className="w-full overflow-x-auto">
+            <table className="w-full border-collapse table-fixed">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/40 text-left text-xs font-bold text-slate-700">
+                  <th className="w-[70px] border-r border-slate-200 px-3 py-2.5 text-center">
+                    #
+                  </th>
+                  <th className="w-[21%] border-r border-slate-200 px-4 py-2.5 text-right">
+                    Start
+                  </th>
+                  <th className="w-[92px] border-r border-slate-200 px-3 py-2.5 text-center">
+                    <span className="inline-flex items-center justify-center gap-0.5 text-[#059669]">
+                      <span aria-hidden="true">✓</span> Win
+                    </span>
+                  </th>
+                  <th className="w-[92px] border-r border-slate-200 px-3 py-2.5 text-center">
+                    <span className="inline-flex items-center justify-center gap-0.5 text-[#DC2626]">
+                      <span aria-hidden="true">✗</span> Loss
+                    </span>
+                  </th>
+                  <th className="w-[21%] border-r border-slate-200 px-4 py-2.5 text-right">
+                    <span className="whitespace-nowrap">TP {account.tpTargetPct}%</span>
+                  </th>
+                  <th className="w-[24%] px-4 py-2.5 text-right">
+                    Balance After Profit
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {summary.rows.map((row) => (
+                  <TradeSheetRow
+                    key={row.trade.id}
+                    row={row}
+                    base={base}
+                    disp={disp}
+                    rate={rate}
+                    profitPct={account.profitPct}
+                    onToggle={onToggleTradeOutcome}
+                    onOpenLogic={onOpenTradeLogic}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
 
         <div className="space-y-3 border-t border-slate-200 bg-slate-50/60 px-4 py-3.5">
           <div className="flex flex-wrap items-center gap-2">

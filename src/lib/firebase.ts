@@ -16,7 +16,6 @@ import {
   getDocs,
   getFirestore,
   limit,
-  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -244,9 +243,37 @@ export async function signOutUser(): Promise<void> {
   await signOut(auth);
 }
 
+export interface CloudSyncMeta {
+  exists: boolean;
+  activeAccountId: string | null;
+  /** Exact server timestamp in epoch millis as string (immune to device clock skew) */
+  syncVersion: string | null;
+}
+
 export interface LoadedCloudJournal {
   accounts: TradingAccount[];
   activeAccountId: string | null;
+  syncVersion: string | null;
+}
+
+function timestampToVersion(val: unknown): string | null {
+  if (
+    val &&
+    typeof val === 'object' &&
+    'toMillis' in val &&
+    typeof (val as { toMillis: () => number }).toMillis === 'function'
+  ) {
+    return String((val as { toMillis: () => number }).toMillis());
+  }
+  if (
+    val &&
+    typeof val === 'object' &&
+    'toDate' in val &&
+    typeof (val as { toDate: () => Date }).toDate === 'function'
+  ) {
+    return String((val as { toDate: () => Date }).toDate().getTime());
+  }
+  return typeof val === 'string' && val ? val : null;
 }
 
 function mapCloudAccountDoc(docSnap: QueryDocumentSnapshot<DocumentData>): TradingAccount {
@@ -305,23 +332,46 @@ function mapCloudAccountDoc(docSnap: QueryDocumentSnapshot<DocumentData>): Tradi
   };
 }
 
+/**
+ * Single tiny document read on users/{uid} to check whether another device tapped Sync.
+ * Uses server read when online so other devices immediately see the latest server version.
+ */
+export async function loadCloudSyncMeta(uid: string): Promise<CloudSyncMeta> {
+  if (!isValidFirestoreId(uid)) {
+    return { exists: false, activeAccountId: null, syncVersion: null };
+  }
+  const userRef = doc(db, 'users', uid);
+  const path = `users/${uid}`;
+  try {
+    let prefSnap;
+    try {
+      prefSnap = await getDocFromServer(userRef);
+    } catch {
+      prefSnap = await getDoc(userRef);
+    }
+    if (!prefSnap.exists()) {
+      return { exists: false, activeAccountId: null, syncVersion: null };
+    }
+    const data = prefSnap.data();
+    return {
+      exists: true,
+      activeAccountId: typeof data.activeAccountId === 'string' ? data.activeAccountId : null,
+      syncVersion: timestampToVersion(data.updatedAt),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
 export async function loadCloudJournal(uid: string): Promise<LoadedCloudJournal> {
   const accountsPath = `users/${uid}/accounts`;
-  const userPath = `users/${uid}`;
   let activeAccountId: string | null = null;
+  let syncVersion: string | null = null;
   const accounts: TradingAccount[] = [];
 
-  try {
-    const prefSnap = await getDoc(doc(db, 'users', uid));
-    if (prefSnap.exists()) {
-      const data = prefSnap.data();
-      if (typeof data.activeAccountId === 'string') {
-        activeAccountId = data.activeAccountId;
-      }
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, userPath);
-  }
+  const meta = await loadCloudSyncMeta(uid);
+  activeAccountId = meta.activeAccountId;
+  syncVersion = meta.syncVersion;
 
   try {
     const q = query(
@@ -340,64 +390,7 @@ export async function loadCloudJournal(uid: string): Promise<LoadedCloudJournal>
   // Sort deterministically by creation time ascending
   accounts.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
-  return { accounts, activeAccountId };
-}
-
-export interface CloudSubscriptionCallbacks {
-  onAccounts: (accounts: TradingAccount[], meta: { fromCache: boolean; hasPendingWrites: boolean }) => void;
-  onActiveAccountId: (activeAccountId: string, meta: { fromCache: boolean; hasPendingWrites: boolean }) => void;
-  onError: (err: unknown) => void;
-}
-
-export function subscribeCloudJournal(
-  uid: string,
-  callbacks: CloudSubscriptionCallbacks,
-): () => void {
-  const q = query(
-    collection(db, 'users', uid, 'accounts'),
-    where('ownerId', '==', uid),
-    limit(50),
-  );
-
-  const unsubAccounts = onSnapshot(
-    q,
-    (snap) => {
-      const accounts: TradingAccount[] = [];
-      snap.forEach((docSnap) => {
-        accounts.push(mapCloudAccountDoc(docSnap));
-      });
-      accounts.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      callbacks.onAccounts(accounts, {
-        fromCache: snap.metadata.fromCache,
-        hasPendingWrites: snap.metadata.hasPendingWrites,
-      });
-    },
-    (err) => {
-      callbacks.onError(err);
-    },
-  );
-
-  const unsubPref = onSnapshot(
-    doc(db, 'users', uid),
-    (snap) => {
-      if (!snap.exists()) return;
-      const data = snap.data();
-      if (typeof data.activeAccountId === 'string' && isValidFirestoreId(data.activeAccountId)) {
-        callbacks.onActiveAccountId(data.activeAccountId, {
-          fromCache: snap.metadata.fromCache,
-          hasPendingWrites: snap.metadata.hasPendingWrites,
-        });
-      }
-    },
-    (err) => {
-      callbacks.onError(err);
-    },
-  );
-
-  return () => {
-    unsubAccounts();
-    unsubPref();
-  };
+  return { accounts, activeAccountId, syncVersion };
 }
 
 export async function saveActiveAccountPref(
@@ -471,19 +464,29 @@ export async function deleteCloudAccount(uid: string, accountId: string): Promis
 export async function syncFullStoreToCloud(
   uid: string,
   store: JournalStore,
-  knownCloudIds: Set<string>,
-): Promise<Set<string>> {
+): Promise<{ knownIds: Set<string>; syncVersion: string | null }> {
   const path = `users/${uid}/accounts`;
   const nextKnown = new Set<string>();
-  const batch = writeBatch(db);
   const incomingIds = new Set(store.accounts.map((a) => a.id));
 
   try {
+    // Query actual existing docs in cloud so stale/extra accounts are always removed (exact 1:1 mirror)
+    const existingSnap = await getDocs(
+      query(
+        collection(db, 'users', uid, 'accounts'),
+        where('ownerId', '==', uid),
+        limit(50),
+      ),
+    );
+    const existingIds = new Set<string>();
+    existingSnap.forEach((docSnap) => existingIds.add(docSnap.id));
+
+    const batch = writeBatch(db);
     for (const acc of store.accounts) {
       if (!isValidFirestoreId(acc.id)) continue;
       const ref = doc(db, 'users', uid, 'accounts', acc.id);
       const fields = buildAccountFields(acc);
-      if (knownCloudIds.has(acc.id)) {
+      if (existingIds.has(acc.id)) {
         batch.update(ref, {
           ...fields,
           updatedAt: serverTimestamp(),
@@ -500,7 +503,7 @@ export async function syncFullStoreToCloud(
       nextKnown.add(acc.id);
     }
 
-    for (const oldId of knownCloudIds) {
+    for (const oldId of existingIds) {
       if (!incomingIds.has(oldId) && isValidFirestoreId(oldId)) {
         batch.delete(doc(db, 'users', uid, 'accounts', oldId));
       }
@@ -508,10 +511,19 @@ export async function syncFullStoreToCloud(
 
     await batch.commit();
 
-    if (store.activeAccountId && isValidFirestoreId(store.activeAccountId)) {
-      await saveActiveAccountPref(uid, store.activeAccountId);
+    // Bump users/{uid}.updatedAt (serverTimestamp) so other devices detect this exact sync on open/resume
+    const targetActiveId =
+      store.activeAccountId && isValidFirestoreId(store.activeAccountId)
+        ? store.activeAccountId
+        : store.accounts[0]?.id;
+    let syncVersion: string | null = null;
+    if (targetActiveId && isValidFirestoreId(targetActiveId)) {
+      await saveActiveAccountPref(uid, targetActiveId);
+      const committed = await loadCloudSyncMeta(uid);
+      syncVersion = committed.syncVersion;
     }
-    return nextKnown;
+
+    return { knownIds: nextKnown, syncVersion };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

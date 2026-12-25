@@ -1,19 +1,38 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Cloud, Copy, LogOut, RefreshCw, X } from 'lucide-react';
+import {
+  Check,
+  Cloud,
+  CloudDownload,
+  Copy,
+  LogOut,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import type { User } from 'firebase/auth';
+
+export interface CloudSummaryStats {
+  accountCount: number;
+  tradeCount: number;
+  checkedAt: string;
+}
 
 interface BackupModalProps {
   open: boolean;
   user: User | null;
   authLoading: boolean;
   cloudSyncing: boolean;
+  cloudAction: 'sync' | 'pull' | 'check' | null;
   cloudError: string | null;
   cloudLastSyncedAt: string | null;
-  accountCount: number;
-  tradeCount: number;
+  hasUnsyncedChanges: boolean;
+  cloudAhead: boolean;
+  cloudStats: CloudSummaryStats | null;
+  localAccountCount: number;
+  localTradeCount: number;
   onSignIn: () => void;
   onSignOut: () => void;
-  onSyncNow: () => void;
+  onSync: () => void;
+  onPullLatest: () => void;
   onClose: () => void;
 }
 
@@ -22,13 +41,18 @@ export function BackupModal({
   user,
   authLoading,
   cloudSyncing,
+  cloudAction,
   cloudError,
   cloudLastSyncedAt,
-  accountCount,
-  tradeCount,
+  hasUnsyncedChanges,
+  cloudAhead,
+  cloudStats,
+  localAccountCount,
+  localTradeCount,
   onSignIn,
   onSignOut,
-  onSyncNow,
+  onSync,
+  onPullLatest,
   onClose,
 }: BackupModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -50,8 +74,10 @@ export function BackupModal({
     if (!cloudLastSyncedAt) return null;
     const dt = new Date(cloudLastSyncedAt);
     if (Number.isNaN(dt.getTime())) return null;
-    return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   })();
+
+  const cloudHasData = cloudStats !== null && cloudStats.accountCount > 0;
 
   return (
     <dialog
@@ -91,49 +117,85 @@ export function BackupModal({
                   {user.email}
                 </div>
               </div>
-              <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-[#059669] tabular-nums">
-                {cloudSyncing ? 'Syncing…' : lastSyncLabel ? `Synced ${lastSyncLabel}` : 'Live sync'}
-              </span>
+              {lastSyncLabel && (
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-[#059669] tabular-nums">
+                  {lastSyncLabel}
+                </span>
+              )}
             </div>
-
-            <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-center">
-              <div>
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Accounts
-                </div>
-                <div className="mt-0.5 text-lg font-extrabold text-slate-950 tabular-nums">
-                  {accountCount}
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Trades
-                </div>
-                <div className="mt-0.5 text-lg font-extrabold text-slate-950 tabular-nums">
-                  {tradeCount}
-                </div>
-              </div>
-            </div>
-
-            <p className="text-xs leading-relaxed text-slate-600">
-              Every change uploads automatically and stays synced live across all devices signed in
-              to this Google account. Offline changes upload automatically when back online.
-            </p>
 
             <div className="grid grid-cols-2 gap-2.5">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  This Phone
+                </div>
+                <div className="mt-1 text-base font-extrabold text-slate-950 tabular-nums">
+                  {localAccountCount} acc · {localTradeCount} tr
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Cloud
+                </div>
+                <div className="mt-1 text-base font-extrabold text-slate-950 tabular-nums">
+                  {cloudAction === 'check' || cloudAction === 'pull'
+                    ? 'Updating…'
+                    : cloudStats === null
+                      ? '—'
+                      : cloudStats.accountCount === 0
+                        ? 'Empty'
+                        : `${cloudStats.accountCount} acc · ${cloudStats.tradeCount} tr`}
+                </div>
+              </div>
+            </div>
+
+            {cloudAhead && hasUnsyncedChanges ? (
+              <div
+                role="alert"
+                className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-900"
+              >
+                Your other device synced a newer copy while this phone also has unsynced edits. Tap{' '}
+                <strong>Sync</strong> to keep this phone&apos;s data, or{' '}
+                <strong>Load latest from Cloud</strong> to replace it.
+              </div>
+            ) : (
+              <p className="text-xs leading-relaxed text-slate-600">
+                All ticks and notes save directly on this phone for zero lag. Tap{' '}
+                <strong>Sync</strong> when you&apos;re done—your other device will automatically
+                update to this exact copy next time you open it.
+              </p>
+            )}
+
+            <div className="space-y-2.5">
               <button
                 type="button"
                 disabled={cloudSyncing}
-                onClick={onSyncNow}
-                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-[#2563EB] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                onClick={onSync}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#2563EB] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
               >
-                <RefreshCw className={`h-4 w-4 shrink-0 ${cloudSyncing ? 'animate-spin' : ''}`} />
-                {cloudSyncing ? 'Syncing…' : 'Sync now'}
+                <RefreshCw
+                  className={`h-4 w-4 shrink-0 ${cloudAction === 'sync' ? 'animate-spin' : ''}`}
+                />
+                {cloudAction === 'sync' ? 'Syncing…' : 'Sync'}
               </button>
+
+              {cloudAhead && hasUnsyncedChanges && cloudHasData && (
+                <button
+                  type="button"
+                  disabled={cloudSyncing}
+                  onClick={onPullLatest}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <CloudDownload className="h-4 w-4 shrink-0" />
+                  {cloudAction === 'pull' ? 'Loading…' : 'Load latest from Cloud'}
+                </button>
+              )}
+
               <button
                 type="button"
+                disabled={cloudSyncing}
                 onClick={onSignOut}
-                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
               >
                 <LogOut className="h-4 w-4 shrink-0" />
                 Sign out
@@ -143,8 +205,8 @@ export function BackupModal({
         ) : (
           <>
             <p className="text-xs leading-relaxed text-slate-600">
-              Sign in with Google to automatically upload every edit and sync your accounts, trade
-              sheets, and logic notes live across all your devices.
+              Your journal saves directly on this phone for instant speed. Sign in with Google so
+              one tap on <strong>Sync</strong> keeps all your devices updated automatically.
             </p>
             <button
               type="button"
