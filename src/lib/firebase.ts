@@ -16,12 +16,15 @@ import {
   getDocs,
   getFirestore,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { CurrencyCode, JournalStore, TradeRecord, TradingAccount } from '../types/journal';
@@ -246,6 +249,62 @@ export interface LoadedCloudJournal {
   activeAccountId: string | null;
 }
 
+function mapCloudAccountDoc(docSnap: QueryDocumentSnapshot<DocumentData>): TradingAccount {
+  const d = docSnap.data();
+  const rawTrades = Array.isArray(d.trades) ? d.trades : [];
+  const trades: TradeRecord[] = rawTrades.map((t, idx) => {
+    const rec = t && typeof t === 'object' ? (t as Record<string, unknown>) : {};
+    return {
+      id: typeof rec.id === 'string' && rec.id ? rec.id : `tr_${idx + 1}`,
+      outcome: rec.outcome === 'win' || rec.outcome === 'loss' ? rec.outcome : 'pending',
+      logic: typeof rec.logic === 'string' ? rec.logic : '',
+      mistake: typeof rec.mistake === 'string' ? rec.mistake : '',
+      pair: typeof rec.pair === 'string' ? rec.pair : '',
+      direction: rec.direction === 'Short' ? 'Short' : 'Long',
+      confidence:
+        typeof rec.confidence === 'number' && rec.confidence >= 1 && rec.confidence <= 5
+          ? Math.round(rec.confidence)
+          : null,
+      lesson: typeof rec.lesson === 'string' ? rec.lesson : '',
+    };
+  });
+
+  if (trades.length === 0) {
+    trades.push({ id: 'tr_1', outcome: 'pending', logic: '', mistake: '' });
+  }
+
+  const toIso = (val: unknown): string => {
+    if (
+      val &&
+      typeof val === 'object' &&
+      'toDate' in val &&
+      typeof (val as { toDate: () => Date }).toDate === 'function'
+    ) {
+      return (val as { toDate: () => Date }).toDate().toISOString();
+    }
+    return typeof val === 'string' ? val : new Date().toISOString();
+  };
+
+  return {
+    id: docSnap.id,
+    name: typeof d.name === 'string' ? d.name : 'ACCOUNT',
+    startingCapital: clampNonNegative(Number(d.startingCapital), 400),
+    capitalCurrency: d.capitalCurrency === 'USDT' ? 'USDT' : 'INR',
+    profitPct: clampNonNegative(Number(d.profitPct), 11),
+    lossPct: clampNonNegative(Number(d.lossPct), 11),
+    tpTargetPct: clampNonNegative(Number(d.tpTargetPct), 15),
+    displayCurrency: d.displayCurrency === 'USDT' ? 'USDT' : 'INR',
+    usdtInrRate:
+      Number.isFinite(Number(d.usdtInrRate)) && Number(d.usdtInrRate) > 0
+        ? Number(d.usdtInrRate)
+        : DEFAULT_RATE,
+    autoUpdateRate: typeof d.autoUpdateRate === 'boolean' ? d.autoUpdateRate : true,
+    trades,
+    createdAt: toIso(d.createdAt),
+    updatedAt: toIso(d.updatedAt),
+  };
+}
+
 export async function loadCloudJournal(uid: string): Promise<LoadedCloudJournal> {
   const accountsPath = `users/${uid}/accounts`;
   const userPath = `users/${uid}`;
@@ -272,55 +331,7 @@ export async function loadCloudJournal(uid: string): Promise<LoadedCloudJournal>
     );
     const snap = await getDocs(q);
     snap.forEach((docSnap) => {
-      const d = docSnap.data();
-      const rawTrades = Array.isArray(d.trades) ? d.trades : [];
-      const trades: TradeRecord[] = rawTrades.map((t, idx) => {
-        const rec = t && typeof t === 'object' ? (t as Record<string, unknown>) : {};
-        return {
-          id: typeof rec.id === 'string' && rec.id ? rec.id : `tr_${idx + 1}`,
-          outcome:
-            rec.outcome === 'win' || rec.outcome === 'loss' ? rec.outcome : 'pending',
-          logic: typeof rec.logic === 'string' ? rec.logic : '',
-          mistake: typeof rec.mistake === 'string' ? rec.mistake : '',
-          pair: typeof rec.pair === 'string' ? rec.pair : '',
-          direction: rec.direction === 'Short' ? 'Short' : 'Long',
-          confidence:
-            typeof rec.confidence === 'number' && rec.confidence >= 1 && rec.confidence <= 5
-              ? Math.round(rec.confidence)
-              : null,
-          lesson: typeof rec.lesson === 'string' ? rec.lesson : '',
-        };
-      });
-
-      if (trades.length === 0) {
-        trades.push({ id: 'tr_1', outcome: 'pending', logic: '', mistake: '' });
-      }
-
-      const toIso = (val: unknown): string => {
-        if (val && typeof val === 'object' && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
-          return (val as { toDate: () => Date }).toDate().toISOString();
-        }
-        return typeof val === 'string' ? val : new Date().toISOString();
-      };
-
-      accounts.push({
-        id: docSnap.id,
-        name: typeof d.name === 'string' ? d.name : 'ACCOUNT',
-        startingCapital: clampNonNegative(Number(d.startingCapital), 400),
-        capitalCurrency: d.capitalCurrency === 'USDT' ? 'USDT' : 'INR',
-        profitPct: clampNonNegative(Number(d.profitPct), 11),
-        lossPct: clampNonNegative(Number(d.lossPct), 11),
-        tpTargetPct: clampNonNegative(Number(d.tpTargetPct), 15),
-        displayCurrency: d.displayCurrency === 'USDT' ? 'USDT' : 'INR',
-        usdtInrRate:
-          Number.isFinite(Number(d.usdtInrRate)) && Number(d.usdtInrRate) > 0
-            ? Number(d.usdtInrRate)
-            : DEFAULT_RATE,
-        autoUpdateRate: typeof d.autoUpdateRate === 'boolean' ? d.autoUpdateRate : true,
-        trades,
-        createdAt: toIso(d.createdAt),
-        updatedAt: toIso(d.updatedAt),
-      });
+      accounts.push(mapCloudAccountDoc(docSnap));
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, accountsPath);
@@ -330,6 +341,63 @@ export async function loadCloudJournal(uid: string): Promise<LoadedCloudJournal>
   accounts.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
   return { accounts, activeAccountId };
+}
+
+export interface CloudSubscriptionCallbacks {
+  onAccounts: (accounts: TradingAccount[], meta: { fromCache: boolean; hasPendingWrites: boolean }) => void;
+  onActiveAccountId: (activeAccountId: string, meta: { fromCache: boolean; hasPendingWrites: boolean }) => void;
+  onError: (err: unknown) => void;
+}
+
+export function subscribeCloudJournal(
+  uid: string,
+  callbacks: CloudSubscriptionCallbacks,
+): () => void {
+  const q = query(
+    collection(db, 'users', uid, 'accounts'),
+    where('ownerId', '==', uid),
+    limit(50),
+  );
+
+  const unsubAccounts = onSnapshot(
+    q,
+    (snap) => {
+      const accounts: TradingAccount[] = [];
+      snap.forEach((docSnap) => {
+        accounts.push(mapCloudAccountDoc(docSnap));
+      });
+      accounts.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      callbacks.onAccounts(accounts, {
+        fromCache: snap.metadata.fromCache,
+        hasPendingWrites: snap.metadata.hasPendingWrites,
+      });
+    },
+    (err) => {
+      callbacks.onError(err);
+    },
+  );
+
+  const unsubPref = onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (typeof data.activeAccountId === 'string' && isValidFirestoreId(data.activeAccountId)) {
+        callbacks.onActiveAccountId(data.activeAccountId, {
+          fromCache: snap.metadata.fromCache,
+          hasPendingWrites: snap.metadata.hasPendingWrites,
+        });
+      }
+    },
+    (err) => {
+      callbacks.onError(err);
+    },
+  );
+
+  return () => {
+    unsubAccounts();
+    unsubPref();
+  };
 }
 
 export async function saveActiveAccountPref(

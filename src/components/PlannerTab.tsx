@@ -1,10 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, RefreshCw, X } from 'lucide-react';
+import { Check, ChevronDown, RefreshCw, X } from 'lucide-react';
 import type {
   AccountSummary,
   ComputedTradeRow,
   CurrencyCode,
-  JournalStore,
   TradeOutcome,
   TradingAccount,
 } from '../types/journal';
@@ -17,7 +16,6 @@ import {
   MAX_TRADES,
   MIN_TRADES,
 } from '../utils/calculations';
-import { BackupControls } from './BackupControls';
 
 interface TradeSheetRowProps {
   row: ComputedTradeRow;
@@ -272,7 +270,6 @@ const TradeSheetRow = memo(function TradeSheetRow({
 interface PlannerTabProps {
   account: TradingAccount;
   summary: AccountSummary;
-  store: JournalStore;
   rateLoading: boolean;
   rateSource: string | null;
   rateUpdatedAt: string | null;
@@ -285,7 +282,6 @@ interface PlannerTabProps {
   onToggleTradeOutcome: (tradeId: string, target: TradeOutcome) => void;
   onResetTicks: () => void;
   onResetAll: () => void;
-  onRestoreStore: (nextStore: JournalStore) => void;
   onOpenTradeLogic: (tradeId: string) => void;
 }
 
@@ -294,7 +290,6 @@ type NumericFieldKey = 'capital' | 'trades' | 'profit' | 'loss' | 'tp' | 'rate';
 export function PlannerTab({
   account,
   summary,
-  store,
   rateLoading,
   rateSource,
   rateUpdatedAt,
@@ -304,10 +299,8 @@ export function PlannerTab({
   onToggleTradeOutcome,
   onResetTicks,
   onResetAll,
-  onRestoreStore,
   onOpenTradeLogic,
 }: PlannerTabProps) {
-  const [backupOpen, setBackupOpen] = useState(false);
   const focusedFieldRef = useRef<NumericFieldKey | null>(null);
 
   const [capitalDraft, setCapitalDraft] = useState(String(account.startingCapital));
@@ -1041,28 +1034,6 @@ export function PlannerTab({
             >
               Reset all
             </button>
-          </div>
-
-          <div className="border-t border-slate-200 pt-3">
-            <button
-              type="button"
-              aria-expanded={backupOpen}
-              onClick={() => setBackupOpen((prev) => !prev)}
-              className="flex min-h-[38px] w-full items-center gap-1.5 text-left text-sm font-bold text-slate-900 hover:text-[#2563EB]"
-            >
-              {backupOpen ? (
-                <ChevronDown className="h-4 w-4 shrink-0" />
-              ) : (
-                <ChevronRight className="h-4 w-4 shrink-0" />
-              )}
-              Backup / restore
-            </button>
-
-            {backupOpen && (
-              <div className="mt-3 rounded-xl border border-slate-200 bg-white p-3.5">
-                <BackupControls store={store} onRestore={onRestoreStore} compact />
-              </div>
-            )}
           </div>
 
           <p className="border-t border-slate-200 pt-3 text-xs leading-relaxed text-slate-500">

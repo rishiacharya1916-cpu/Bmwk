@@ -30,9 +30,11 @@ import {
   saveActiveAccountPref,
   signInWithGoogle,
   signOutUser,
+  subscribeCloudJournal,
   syncFullStoreToCloud,
   upsertCloudAccount,
 } from './lib/firebase';
+import { mergeJournals } from './lib/syncMerge';
 import { PlannerTab } from './components/PlannerTab';
 import { LogicTab } from './components/LogicTab';
 import { AccountsTab } from './components/AccountsTab';
@@ -77,6 +79,12 @@ export default function App() {
   const activePrefDirtyRef = useRef(false);
   const syncTimerRef = useRef<number | null>(null);
   const localSaveTimerRef = useRef<number | null>(null);
+  const inFlightFlushRef = useRef(false);
+  const needsReflushRef = useRef(false);
+  const unsubCloudRef = useRef<(() => void) | null>(null);
+  const userRef = useRef<User | null>(null);
+  const localEditedRef = useRef(false);
+  const hydratePromiseRef = useRef<Promise<void> | null>(null);
   const tradeCountStashRef = useRef<{ accountId: string; trades: TradeRecord[] } | null>(null);
   const storeRef = useRef<JournalStore>(store);
   storeRef.current = store;
@@ -101,6 +109,10 @@ export default function App() {
       if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
       if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
       if (localSaveTimerRef.current) window.clearTimeout(localSaveTimerRef.current);
+      if (unsubCloudRef.current) {
+        unsubCloudRef.current();
+        unsubCloudRef.current = null;
+      }
     };
   }, []);
 
@@ -116,12 +128,14 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    void hydrateDurableStore(storeRef.current, hadLocalAtBootRef.current).then((recovered) => {
+    const p = hydrateDurableStore(storeRef.current, hadLocalAtBootRef.current).then((recovered) => {
       durableReadyRef.current = true;
       if (active && recovered) {
+        storeRef.current = recovered;
         setStore(recovered);
       }
     });
+    hydratePromiseRef.current = p;
     return () => {
       active = false;
     };
@@ -156,27 +170,133 @@ export default function App() {
     [flushLocalSave],
   );
 
-  // Flush synchronously whenever app goes to background or closes on Android APK
+  const flushCloudNow = useCallback(async (uid: string) => {
+    if (syncTimerRef.current) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    if (!cloudHydratedRef.current) return;
+    if (inFlightFlushRef.current) {
+      needsReflushRef.current = true;
+      return;
+    }
+
+    const dirtyIds = Array.from(dirtyAccountIdsRef.current);
+    const prefDirty = activePrefDirtyRef.current;
+    if (dirtyIds.length === 0 && !prefDirty) return;
+
+    dirtyAccountIdsRef.current.clear();
+    activePrefDirtyRef.current = false;
+    inFlightFlushRef.current = true;
+    if (isMountedRef.current) setCloudSyncing(true);
+
+    const failedIds: string[] = [];
+    let prefFailed = false;
+
+    try {
+      const snapshot = storeRef.current;
+      for (const id of dirtyIds) {
+        const acc = snapshot.accounts.find((a) => a.id === id);
+        if (!acc) continue;
+        try {
+          await upsertCloudAccount(uid, acc, knownCloudIdsRef.current);
+        } catch {
+          failedIds.push(id);
+        }
+      }
+      if (prefDirty && snapshot.activeAccountId) {
+        try {
+          await saveActiveAccountPref(uid, snapshot.activeAccountId);
+        } catch {
+          prefFailed = true;
+        }
+      }
+
+      if (failedIds.length > 0 || prefFailed) {
+        for (const id of failedIds) dirtyAccountIdsRef.current.add(id);
+        if (prefFailed) activePrefDirtyRef.current = true;
+        if (isMountedRef.current) {
+          setCloudError('Offline or sync interrupted — pending changes will auto-upload.');
+        }
+      } else if (isMountedRef.current) {
+        setCloudLastSyncedAt(new Date().toISOString());
+        setCloudError(null);
+      }
+    } finally {
+      inFlightFlushRef.current = false;
+      if (isMountedRef.current) setCloudSyncing(false);
+      // If user made another edit while upload was running, flush it immediately
+      if (
+        needsReflushRef.current &&
+        (dirtyAccountIdsRef.current.size > 0 || activePrefDirtyRef.current)
+      ) {
+        needsReflushRef.current = false;
+        if (failedIds.length === 0 && !prefFailed && userRef.current?.uid === uid) {
+          void flushCloudNow(uid);
+        }
+      } else {
+        needsReflushRef.current = false;
+      }
+    }
+  }, []);
+
+  const scheduleCloudFlush = useCallback(
+    (uid: string, immediate = false) => {
+      if (!cloudHydratedRef.current) return;
+      if (immediate) {
+        void flushCloudNow(uid);
+        return;
+      }
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = window.setTimeout(() => {
+        void flushCloudNow(uid);
+      }, 300);
+    },
+    [flushCloudNow],
+  );
+
+  // Flush local AND cloud immediately whenever app goes to background, closes, or comes back online
   useEffect(() => {
-    const onHidden = () => {
-      if (document.visibilityState === 'hidden') {
-        flushLocalSave(storeRef.current);
+    const flushAll = () => {
+      flushLocalSave(storeRef.current);
+      if (userRef.current && cloudHydratedRef.current) {
+        void flushCloudNow(userRef.current.uid);
       }
     };
-    const onPageHide = () => flushLocalSave(storeRef.current);
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') {
+        flushAll();
+      }
+    };
+    const onOnline = () => {
+      if (userRef.current && cloudHydratedRef.current) {
+        void flushCloudNow(userRef.current.uid);
+      }
+    };
     document.addEventListener('visibilitychange', onHidden);
-    window.addEventListener('pagehide', onPageHide);
-    window.addEventListener('beforeunload', onPageHide);
+    window.addEventListener('pagehide', flushAll);
+    window.addEventListener('beforeunload', flushAll);
+    window.addEventListener('online', onOnline);
     return () => {
       document.removeEventListener('visibilitychange', onHidden);
-      window.removeEventListener('pagehide', onPageHide);
-      window.removeEventListener('beforeunload', onPageHide);
+      window.removeEventListener('pagehide', flushAll);
+      window.removeEventListener('beforeunload', flushAll);
+      window.removeEventListener('online', onOnline);
     };
-  }, [flushLocalSave]);
+  }, [flushLocalSave, flushCloudNow]);
 
-  // Listen for Firebase Auth state changes and hydrate cloud journal once authenticated
+  // Listen for Firebase Auth state changes, safely merge latest edits, and attach live onSnapshot sync
   useEffect(() => {
+    let activeAuthGen = 0;
+
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      const authGen = ++activeAuthGen;
+      if (unsubCloudRef.current) {
+        unsubCloudRef.current();
+        unsubCloudRef.current = null;
+      }
+
+      userRef.current = nextUser;
       setUser(nextUser);
       setAuthReady(true);
 
@@ -190,96 +310,172 @@ export default function App() {
 
       setCloudSyncing(true);
       setCloudError(null);
-      try {
-        const loaded = await loadCloudJournal(nextUser.uid);
-        if (!isMountedRef.current) return;
 
-        if (loaded.accounts.length > 0) {
-          knownCloudIdsRef.current = new Set(loaded.accounts.map((a) => a.id));
-          const activeId =
-            loaded.activeAccountId &&
-            loaded.accounts.some((a) => a.id === loaded.activeAccountId)
-              ? loaded.activeAccountId
-              : loaded.accounts[0].id;
-          const nextStore: JournalStore = {
-            version: 1,
-            activeAccountId: activeId,
-            accounts: loaded.accounts,
-            lastSavedAt: new Date().toISOString(),
-          };
-          setStore(nextStore);
-          scheduleLocalSave(nextStore, true);
-          setCloudLastSyncedAt(new Date().toISOString());
-        } else {
-          const nextKnown = await syncFullStoreToCloud(
-            nextUser.uid,
-            storeRef.current,
-            knownCloudIdsRef.current,
-          );
-          if (!isMountedRef.current) return;
-          knownCloudIdsRef.current = nextKnown;
-          setCloudLastSyncedAt(new Date().toISOString());
+      try {
+        // Ensure any IndexedDB / Capacitor Preferences recovery finishes before merging
+        if (hydratePromiseRef.current) {
+          await hydratePromiseRef.current;
         }
+        if (!isMountedRef.current || authGen !== activeAuthGen) return;
+
+        const loaded = await loadCloudJournal(nextUser.uid);
+        if (!isMountedRef.current || authGen !== activeAuthGen) return;
+
+        knownCloudIdsRef.current = new Set(loaded.accounts.map((a) => a.id));
+
+        const localWasPersisted = hadLocalAtBootRef.current || localEditedRef.current;
+        const merge = mergeJournals(
+          storeRef.current,
+          loaded.accounts,
+          loaded.activeAccountId,
+          localWasPersisted,
+        );
+
+        storeRef.current = merge.mergedStore;
+        setStore(merge.mergedStore);
+        scheduleLocalSave(merge.mergedStore, true);
+
+        // Immediately upload any newer local edits or local-only accounts
+        for (const acc of merge.accountsToUpload) {
+          await upsertCloudAccount(nextUser.uid, acc, knownCloudIdsRef.current);
+        }
+        if (merge.shouldUploadActivePref && merge.mergedStore.activeAccountId) {
+          await saveActiveAccountPref(nextUser.uid, merge.mergedStore.activeAccountId);
+        }
+
+        if (!isMountedRef.current || authGen !== activeAuthGen) return;
         cloudHydratedRef.current = true;
+        setCloudLastSyncedAt(new Date().toISOString());
+
+        // Attach real-time cross-device listeners
+        unsubCloudRef.current = subscribeCloudJournal(nextUser.uid, {
+          onAccounts: (remoteAccounts, meta) => {
+            if (!isMountedRef.current || authGen !== activeAuthGen) return;
+            if (meta.hasPendingWrites || inFlightFlushRef.current) return;
+
+            const current = storeRef.current;
+            const remoteById = new Map(remoteAccounts.map((a) => [a.id, a]));
+            const nextKnown = new Set<string>(remoteAccounts.map((a) => a.id));
+            // Keep locally dirty new accounts in knownCloudIds tracking only when confirmed
+            knownCloudIdsRef.current = nextKnown;
+
+            let changed = false;
+            const nextAccounts: TradingAccount[] = [];
+
+            for (const remoteAcc of remoteAccounts) {
+              if (dirtyAccountIdsRef.current.has(remoteAcc.id)) {
+                const localPending = current.accounts.find((a) => a.id === remoteAcc.id);
+                nextAccounts.push(localPending ?? remoteAcc);
+                continue;
+              }
+              const localAcc = current.accounts.find((a) => a.id === remoteAcc.id);
+              if (!localAcc) {
+                nextAccounts.push(remoteAcc);
+                changed = true;
+                continue;
+              }
+              const remoteMs = Date.parse(remoteAcc.updatedAt) || 0;
+              const localMs = Date.parse(localAcc.updatedAt) || 0;
+              if (
+                remoteMs > localMs ||
+                (remoteMs === localMs && JSON.stringify(remoteAcc) !== JSON.stringify(localAcc))
+              ) {
+                nextAccounts.push(remoteAcc);
+                changed = true;
+              } else {
+                nextAccounts.push(localAcc);
+              }
+            }
+
+            // Retain any brand-new local accounts still queued for upload
+            for (const localAcc of current.accounts) {
+              if (!remoteById.has(localAcc.id)) {
+                if (dirtyAccountIdsRef.current.has(localAcc.id)) {
+                  nextAccounts.push(localAcc);
+                } else {
+                  changed = true;
+                }
+              }
+            }
+
+            if (nextAccounts.length === 0) return;
+
+            if (changed) {
+              nextAccounts.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+              const nextActiveId = nextAccounts.some((a) => a.id === current.activeAccountId)
+                ? current.activeAccountId
+                : nextAccounts[0].id;
+              const updated: JournalStore = {
+                version: 1,
+                activeAccountId: nextActiveId,
+                accounts: nextAccounts,
+                lastSavedAt: new Date().toISOString(),
+              };
+              storeRef.current = updated;
+              setStore(updated);
+              scheduleLocalSave(updated, true);
+            }
+
+            if (!meta.fromCache) {
+              setCloudLastSyncedAt(new Date().toISOString());
+              setCloudError(null);
+            }
+          },
+          onActiveAccountId: (remoteActiveId, meta) => {
+            if (!isMountedRef.current || authGen !== activeAuthGen) return;
+            if (meta.hasPendingWrites || activePrefDirtyRef.current || inFlightFlushRef.current) {
+              return;
+            }
+            const current = storeRef.current;
+            if (
+              remoteActiveId !== current.activeAccountId &&
+              current.accounts.some((a) => a.id === remoteActiveId)
+            ) {
+              const updated: JournalStore = {
+                ...current,
+                activeAccountId: remoteActiveId,
+                lastSavedAt: new Date().toISOString(),
+              };
+              storeRef.current = updated;
+              setStore(updated);
+              scheduleLocalSave(updated, true);
+            }
+          },
+          onError: () => {
+            if (!isMountedRef.current || authGen !== activeAuthGen) return;
+            setCloudError('Live sync paused — changes remain saved locally and will retry.');
+          },
+        });
       } catch {
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || authGen !== activeAuthGen) return;
         setCloudError('Could not load cloud data right now. Local copy is active.');
       } finally {
-        if (isMountedRef.current) setCloudSyncing(false);
+        if (isMountedRef.current && authGen === activeAuthGen) setCloudSyncing(false);
       }
     });
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      if (unsubCloudRef.current) {
+        unsubCloudRef.current();
+        unsubCloudRef.current = null;
+      }
+    };
   }, [scheduleLocalSave]);
 
-  const scheduleCloudFlush = useCallback((uid: string) => {
-    if (!cloudHydratedRef.current) return;
-    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
-    syncTimerRef.current = window.setTimeout(async () => {
-      const dirtyIds = Array.from(dirtyAccountIdsRef.current);
-      const prefDirty = activePrefDirtyRef.current;
-      if (dirtyIds.length === 0 && !prefDirty) return;
-
-      dirtyAccountIdsRef.current.clear();
-      activePrefDirtyRef.current = false;
-
-      setCloudSyncing(true);
-      try {
-        const snapshot = storeRef.current;
-        for (const id of dirtyIds) {
-          const acc = snapshot.accounts.find((a) => a.id === id);
-          if (acc) {
-            await upsertCloudAccount(uid, acc, knownCloudIdsRef.current);
-          }
-        }
-        if (prefDirty && snapshot.activeAccountId) {
-          await saveActiveAccountPref(uid, snapshot.activeAccountId);
-        }
-        if (isMountedRef.current) {
-          setCloudLastSyncedAt(new Date().toISOString());
-          setCloudError(null);
-        }
-      } catch {
-        if (isMountedRef.current) {
-          setCloudError('Cloud sync paused — changes remain saved locally.');
-        }
-      } finally {
-        if (isMountedRef.current) setCloudSyncing(false);
-      }
-    }, 1500);
-  }, []);
-
   const markAccountDirty = useCallback(
-    (accountId: string, alsoActivePref = false) => {
-      if (!user) return;
+    (accountId: string, alsoActivePref = false, immediate = false) => {
+      localEditedRef.current = true;
+      if (!userRef.current) return;
       dirtyAccountIdsRef.current.add(accountId);
       if (alsoActivePref) activePrefDirtyRef.current = true;
-      scheduleCloudFlush(user.uid);
+      scheduleCloudFlush(userRef.current.uid, immediate);
     },
-    [user, scheduleCloudFlush],
+    [scheduleCloudFlush],
   );
 
   const commitStore = useCallback(
     (updater: (prev: JournalStore) => JournalStore, immediateSave = false) => {
+      localEditedRef.current = true;
       setStore((prev) => {
         const next: JournalStore = {
           ...updater(prev),
@@ -345,7 +541,7 @@ export default function App() {
         }),
         immediate,
       );
-      markAccountDirty(targetId);
+      markAccountDirty(targetId, false, immediate);
     },
     [commitStore, markAccountDirty],
   );
@@ -453,7 +649,7 @@ export default function App() {
         setCloudError('Sign-in cancelled.');
       } else if (msg === 'APK_UPDATE_REQUIRED') {
         setCloudError(
-          'This installed APK uses an older login setup. Rebuild & install the latest APK from GitHub Actions, or use Local Backup & Restore below.',
+          'This installed APK uses an older login setup. Rebuild & install the latest APK from GitHub Actions to sign in with Google.',
         );
       } else if (msg.startsWith('NATIVE_GOOGLE_ERROR')) {
         setCloudError(msg);
@@ -470,7 +666,7 @@ export default function App() {
         );
       } else if (lower.includes('unauthorized-domain') || lower.includes('webview')) {
         setCloudError(
-          'WebView popup sign-in is blocked by Google. Install the latest APK from GitHub Actions or use Local Backup & Restore below.',
+          'WebView popup sign-in is blocked by Google. Install the latest APK from GitHub Actions to sign in with Google.',
         );
       } else {
         setCloudError(msg || 'Google sign-in failed. Please try again.');
@@ -482,13 +678,20 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     try {
+      if (userRef.current && cloudHydratedRef.current) {
+        await flushCloudNow(userRef.current.uid);
+      }
+      if (unsubCloudRef.current) {
+        unsubCloudRef.current();
+        unsubCloudRef.current = null;
+      }
       await signOutUser();
       setBackupModalOpen(false);
-      showToast('Signed out. Local copy remains saved.');
+      showToast('Signed out.');
     } catch {
       setCloudError('Could not sign out right now.');
     }
-  }, [showToast]);
+  }, [flushCloudNow, showToast]);
 
   const handleManualSync = useCallback(async () => {
     if (!user) return;
@@ -504,7 +707,7 @@ export default function App() {
       dirtyAccountIdsRef.current.clear();
       activePrefDirtyRef.current = false;
       setCloudLastSyncedAt(new Date().toISOString());
-      showToast('Cloud backup synced.');
+      showToast('Cloud synced.');
     } catch {
       setCloudError('Sync failed. Check connection and try again.');
     } finally {
@@ -533,7 +736,7 @@ export default function App() {
         }),
         true,
       );
-      markAccountDirty(targetId);
+      markAccountDirty(targetId, false, true);
     },
     [commitStore, markAccountDirty],
   );
@@ -591,7 +794,7 @@ export default function App() {
       }),
       true,
     );
-    markAccountDirty(targetId);
+    markAccountDirty(targetId, false, true);
     showToast(`Added Trade #${nextNum}`);
   }, [commitStore, markAccountDirty, showToast]);
 
@@ -632,7 +835,7 @@ export default function App() {
         }),
         true,
       );
-      markAccountDirty(accountId);
+      markAccountDirty(accountId, false, true);
 
       setUndoBanner({
         message: `Reset Trade #${idx + 1} notes.`,
@@ -675,7 +878,7 @@ export default function App() {
       }),
       true,
     );
-    markAccountDirty(accountId);
+    markAccountDirty(accountId, false, true);
     setUndoBanner(null);
     if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     showToast('Trade notes restored.');
@@ -705,7 +908,7 @@ export default function App() {
           }),
           true,
         );
-        markAccountDirty(targetId);
+        markAccountDirty(targetId, false, true);
         setConfirmState(null);
         showToast('All trade ticks reset to Pending.');
       },
@@ -743,7 +946,7 @@ export default function App() {
           }),
           true,
         );
-        markAccountDirty(targetId);
+        markAccountDirty(targetId, false, true);
         setConfirmState(null);
         showToast(`Reset ${currentAcc.name} to defaults.`);
       },
@@ -782,7 +985,7 @@ export default function App() {
           }),
           true,
         );
-        markAccountDirty(targetId);
+        markAccountDirty(targetId, false, true);
         setConfirmState(null);
         showToast('Cleared all logic & mistakes notes.');
       },
@@ -810,7 +1013,7 @@ export default function App() {
         }),
         true,
       );
-      markAccountDirty(fresh.id, true);
+      markAccountDirty(fresh.id, true, true);
       showToast(`Created "${fresh.name}".`);
     },
     [activeAccount.usdtInrRate, commitStore, markAccountDirty, showToast],
@@ -829,7 +1032,7 @@ export default function App() {
         }),
         true,
       );
-      markAccountDirty(accountId);
+      markAccountDirty(accountId, false, true);
       showToast(`Renamed account to "${newName}".`);
     },
     [commitStore, markAccountDirty, showToast],
@@ -880,7 +1083,7 @@ export default function App() {
               setCloudError('Could not delete from cloud. Try syncing again.');
             });
             activePrefDirtyRef.current = true;
-            scheduleCloudFlush(user.uid);
+            scheduleCloudFlush(user.uid, true);
           }
 
           setConfirmState(null);
@@ -891,36 +1094,12 @@ export default function App() {
     [commitStore, user, scheduleCloudFlush, showToast],
   );
 
-  const handleRestoreStore = useCallback(
-    (nextStore: JournalStore) => {
-      const updated = { ...nextStore, lastSavedAt: new Date().toISOString() };
-      storeRef.current = updated;
-      setStore(updated);
-      scheduleLocalSave(updated, true);
-      if (user && cloudHydratedRef.current) {
-        setCloudSyncing(true);
-        void syncFullStoreToCloud(user.uid, updated, knownCloudIdsRef.current)
-          .then((nextKnown) => {
-            knownCloudIdsRef.current = nextKnown;
-            setCloudLastSyncedAt(new Date().toISOString());
-            setCloudError(null);
-          })
-          .catch(() => setCloudError('Restored locally; cloud sync failed.'))
-          .finally(() => {
-            if (isMountedRef.current) setCloudSyncing(false);
-          });
-      }
-      showToast(`Restored ${nextStore.accounts.length} account(s).`);
-    },
-    [scheduleLocalSave, user, showToast],
-  );
-
   const handleSelectActiveAccount = useCallback(
     (id: string) => {
       commitStore((prev) => ({ ...prev, activeAccountId: id }), true);
       if (user && cloudHydratedRef.current) {
         activePrefDirtyRef.current = true;
-        scheduleCloudFlush(user.uid);
+        scheduleCloudFlush(user.uid, true);
       }
     },
     [commitStore, user, scheduleCloudFlush],
@@ -1052,7 +1231,7 @@ export default function App() {
             role="alert"
             className="mb-3 rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-semibold text-[#991B1B]"
           >
-            Warning: Storage could not save ({storageError}). Sign in or use Backup to save a copy.
+            Warning: Local cache could not save ({storageError}). Sign in with Google to sync safely.
           </div>
         )}
 
@@ -1060,7 +1239,6 @@ export default function App() {
           <PlannerTab
             account={activeAccount}
             summary={activeSummary}
-            store={store}
             rateLoading={rateLoading}
             rateSource={rateSource}
             rateUpdatedAt={rateUpdatedAt}
@@ -1070,7 +1248,6 @@ export default function App() {
             onToggleTradeOutcome={handleToggleTradeOutcome}
             onResetTicks={handleResetTicks}
             onResetAll={handleResetAll}
-            onRestoreStore={handleRestoreStore}
             onOpenTradeLogic={handleOpenTradeLogic}
           />
         )}
@@ -1157,11 +1334,11 @@ export default function App() {
         cloudSyncing={cloudSyncing}
         cloudError={cloudError}
         cloudLastSyncedAt={cloudLastSyncedAt}
-        store={store}
+        accountCount={store.accounts.length}
+        tradeCount={store.accounts.reduce((acc, a) => acc + a.trades.length, 0)}
         onSignIn={() => void handleSignIn()}
         onSignOut={() => void handleSignOut()}
         onSyncNow={() => void handleManualSync()}
-        onRestore={handleRestoreStore}
         onClose={() => setBackupModalOpen(false)}
       />
     </div>
