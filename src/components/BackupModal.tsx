@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
-import { Cloud, LogOut, RefreshCw, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Cloud, Copy, LogOut, RefreshCw, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { JournalStore } from '../types/journal';
 import { BackupControls } from './BackupControls';
@@ -34,6 +34,7 @@ export function BackupModal({
   onClose,
 }: BackupModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const [copiedSha, setCopiedSha] = useState(false);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -136,14 +137,86 @@ export function BackupModal({
             </>
           )}
 
-          {cloudError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-[#991B1B]"
-            >
-              {cloudError}
-            </div>
-          )}
+          {cloudError && (() => {
+            if (cloudError.startsWith('NATIVE_GOOGLE_ERROR')) {
+              const fields: Record<string, string> = {};
+              cloudError
+                .split(' | ')
+                .slice(1)
+                .forEach((part) => {
+                  const idx = part.indexOf('=');
+                  if (idx > 0) {
+                    fields[part.slice(0, idx)] = part.slice(idx + 1);
+                  }
+                });
+              const sha1 = fields.sha1 ?? '';
+              const pkg = fields.pkg ?? '';
+              const code = fields.code ?? '';
+              const webClientId = fields.webClientId ?? '';
+              const rawMsg = fields.msg ?? '';
+              return (
+                <div
+                  role="alert"
+                  className="space-y-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-[#991B1B]"
+                >
+                  <div className="font-bold">
+                    Google Sign-In failed{code ? ` (code ${code})` : ''}
+                  </div>
+                  {sha1 && (
+                    <div className="space-y-1">
+                      <div className="font-semibold text-[#7F1D1D]">
+                        Installed APK SHA-1 (exact):
+                      </div>
+                      <div className="break-all rounded-lg border border-red-200 bg-white px-2.5 py-1.5 font-mono text-[11px] font-semibold text-slate-900 select-all">
+                        {sha1}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(sha1).catch(() => {});
+                          setCopiedSha(true);
+                          window.setTimeout(() => setCopiedSha(false), 1800);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#991B1B] hover:bg-red-100"
+                      >
+                        {copiedSha ? (
+                          <Check className="h-3.5 w-3.5 text-[#059669]" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedSha ? 'Copied SHA-1' : 'Copy SHA-1'}
+                      </button>
+                    </div>
+                  )}
+                  <div className="space-y-0.5 break-all text-[11px] leading-snug text-[#7F1D1D]">
+                    {pkg && (
+                      <div>
+                        <span className="font-semibold">Package:</span> {pkg}
+                      </div>
+                    )}
+                    {webClientId && (
+                      <div>
+                        <span className="font-semibold">Web Client ID:</span> {webClientId}
+                      </div>
+                    )}
+                    {rawMsg && rawMsg !== 'none' && (
+                      <div>
+                        <span className="font-semibold">Details:</span> {rawMsg}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <div
+                role="alert"
+                className="break-words rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-[#991B1B]"
+              >
+                {cloudError}
+              </div>
+            );
+          })()}
         </div>
 
         <div className="space-y-3 p-5">

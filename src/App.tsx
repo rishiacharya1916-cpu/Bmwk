@@ -455,6 +455,8 @@ export default function App() {
         setCloudError(
           'This installed APK uses an older login setup. Rebuild & install the latest APK from GitHub Actions, or use Local Backup & Restore below.',
         );
+      } else if (msg.startsWith('NATIVE_GOOGLE_ERROR')) {
+        setCloudError(msg);
       } else if (
         lower.includes('28444') ||
         lower.includes('developer_error') ||
